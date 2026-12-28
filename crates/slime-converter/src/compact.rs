@@ -29,6 +29,8 @@ pub(crate) struct CompactEntry {
 
 pub(crate) struct CompactDictionary {
     fst: fst::raw::Fst<&'static [u8]>,
+    completions: fst::Set<&'static [u8]>,
+    word_prefixes: fst::Set<&'static [u8]>,
     reverse_fst: fst::raw::Fst<&'static [u8]>,
     entry_count: usize,
     max_reading_bytes: usize,
@@ -56,11 +58,23 @@ impl CompactDictionary {
                 u32::from_le_bytes(ENTRIES[8..12].try_into().expect("header slice")) as usize;
             Self {
                 fst: fst::raw::Fst::new(READINGS_FST).expect("valid bundled reading FST"),
+                completions: fst::Set::new(
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-completions.fst"))[..],
+                )
+                .expect("valid completion index"),
+                word_prefixes: fst::Set::new(
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-prefixes.fst"))[..],
+                )
+                .expect("valid bundled word prefixes"),
                 reverse_fst: fst::raw::Fst::new(REVERSE_FST).expect("valid bundled reverse FST"),
                 entry_count,
                 max_reading_bytes,
             }
         })
+    }
+
+    pub(crate) fn has_word_completion(&self, prefix: &str) -> bool {
+        self.word_prefixes.contains(prefix)
     }
 
     pub(crate) fn entry_count(&self) -> usize {
@@ -95,6 +109,35 @@ impl CompactDictionary {
             if node.is_final() {
                 let block = output.cat(node.final_output()).value();
                 for_each_entry_at(block, &mut |entry| callback(index + 1, entry));
+            }
+        }
+    }
+
+    /// Only visit proper continuations; bound the scan even for highly
+    /// productive prefixes. Keys are borrowed from the FST stream.
+    pub(crate) fn visit_completions(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, CompactEntry),
+    ) {
+        use fst::{IntoStreamer, Streamer};
+
+        // Most full sentences cannot be a dictionary prefix. A small
+        // negative filter avoids constructing a range stream on each key.
+        if !self.completions.contains(prefix) {
+            return;
+        }
+        let mut stream = self.fst.range().gt(prefix.as_bytes()).into_stream();
+        for _ in 0..128 {
+            let Some((key, offset)) = stream.next() else {
+                break;
+            };
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let reading = std::str::from_utf8(key).expect("bundled reading");
+            if reading.len() <= prefix.len() + 3 * 'あ'.len_utf8() {
+                for_each_entry_at(offset.value(), &mut |entry| visit(reading, entry));
             }
         }
     }

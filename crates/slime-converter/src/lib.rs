@@ -2,6 +2,7 @@
 //! dictionary.
 
 mod compact;
+mod completion;
 mod pronunciation;
 mod ranking;
 mod symbol_candidates;
@@ -33,6 +34,28 @@ pub struct DictionaryEntry {
 }
 
 const _: () = assert!(std::mem::size_of::<DictionaryEntry>() <= 64);
+
+// Place names and titles are useful when the user has already
+// typed a distinctive prefix. Do not let a cheap proper noun
+// overwhelm a common noun that shares a short prefix.
+fn completion_priority(entry: &DictionaryEntry) -> (bool, i32, usize, &str) {
+    let cost = if matches!(entry.left_id, 1920 | 1924..=1928)
+        && !(entry.left_id == 1924
+            && entry
+                .surface
+                .ends_with(['県', '駅', '島', '線', '道', '府']))
+    {
+        entry.word_cost + 3000
+    } else {
+        entry.word_cost
+    };
+    (
+        completion::secondary(entry.left_id, &entry.surface, entry.word_cost),
+        cost,
+        entry.reading.len(),
+        &entry.surface,
+    )
+}
 
 impl DictionaryEntry {
     #[must_use]
@@ -93,6 +116,7 @@ pub struct DictionaryLayer {
     id: CompactString,
     name: CompactString,
     entries: Arc<[DictionaryEntry]>,
+    word_prefixes: Arc<HashSet<CompactString>>,
     max_reading_bytes: usize,
 }
 
@@ -104,6 +128,13 @@ impl DictionaryLayer {
         mut entries: Vec<DictionaryEntry>,
     ) -> Self {
         sort_entries(&mut entries);
+        let word_prefixes = entries
+            .iter()
+            .flat_map(|entry| {
+                completion::word_prefixes(&entry.reading, &entry.surface, entry.word_cost)
+            })
+            .map(CompactString::from)
+            .collect();
         let max_reading_bytes = entries
             .iter()
             .map(|entry| entry.reading.len())
@@ -113,6 +144,7 @@ impl DictionaryLayer {
             id: id.into(),
             name: name.into(),
             entries: entries.into(),
+            word_prefixes: Arc::new(word_prefixes),
             max_reading_bytes,
         }
     }
@@ -2339,6 +2371,34 @@ fn should_expand_numeric_particle_suru(reading: &str, right_context: &str) -> bo
     })
 }
 
+// Restrict this preference to the inflected verb. Standalone words,
+// compounds like 勤め先 and unrelated readings retain their own costs.
+fn tsutome_preference(left: &str) -> Option<char> {
+    if left.ends_with(['を', 'が', 'も', 'は']) {
+        return Some('務');
+    }
+    let place = left.strip_suffix('に')?;
+    if [
+        "かいしゃ",
+        "きぎょう",
+        "ぎんこう",
+        "びょういん",
+        "やくしょ",
+        "がっこう",
+        "じむしょ",
+        "みせ",
+        "しょくば",
+        "こうむてん",
+    ]
+    .iter()
+    .any(|suffix| place.ends_with(suffix))
+    {
+        Some('勤')
+    } else {
+        Some('努')
+    }
+}
+
 fn is_hiragana_character(character: char) -> bool {
     matches!(character, '\u{3040}'..='\u{309f}')
 }
@@ -2548,6 +2608,75 @@ impl Dictionary {
         let mut found = false;
         self.for_each_exact(reading, |_| found = true);
         found
+    }
+
+    /// Kana greetings are real dictionary entries, even when the surface
+    /// equals the reading. Do not rank them as unknown literal fallbacks.
+    #[must_use]
+    pub fn is_kana_greeting(&self, reading: &str) -> bool {
+        if reading.chars().count() < 4 {
+            return false;
+        }
+        let mut found = false;
+        self.for_each_exact(reading, |entry| {
+            found |= entry.left_id == 2591 && entry.surface == reading && entry.word_cost <= 3000;
+        });
+        found
+    }
+
+    /// A short extension could finish a common compound or loanword.
+    /// No prediction is emitted and no continuation search is performed.
+    #[must_use]
+    pub fn has_word_completion(&self, prefix: &str) -> bool {
+        self.bundled
+            .is_some_and(|dict| dict.has_word_completion(prefix))
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.word_prefixes.contains(prefix))
+    }
+
+    /// Check for a competing adverb without allocating or ranking suggestions.
+    #[must_use]
+    pub fn has_competing_adverb(&self, prefix: &str, head: &str) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        let mut found = false;
+        dict.visit_completions(prefix, |_, entry| {
+            found |= entry.left_id == 12
+                && completion::eligible(entry.left_id, entry.surface, entry.word_cost, false)
+                && !entry.surface.starts_with(head);
+        });
+        found
+    }
+
+    /// Short dictionary continuations for cold-start completion. Exclude
+    /// personal names, inflections and single kanji. Keep the full reading for
+    /// checking pending romaji and recording explicit selection.
+    #[must_use]
+    pub fn word_completions(&self, prefix: &str) -> Vec<DictionaryEntry> {
+        let Some(dict) = self.bundled else {
+            return Vec::new();
+        };
+        let length = prefix.chars().count();
+        if length < 3 || !prefix.chars().all(is_katakana_run_character) {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        dict.visit_completions(prefix, |reading, entry| {
+            if completion::eligible(entry.left_id, entry.surface, entry.word_cost, length == 3) {
+                matches.push(DictionaryEntry::with_pos(
+                    reading,
+                    entry.surface,
+                    entry.left_id,
+                    entry.right_id,
+                    entry.word_cost,
+                ));
+            }
+        });
+        matches.sort_unstable_by(|a, b| completion_priority(a).cmp(&completion_priority(b)));
+        matches
     }
 
     /// Returns whether an exact reading-surface pair is already present.
@@ -5597,7 +5726,35 @@ impl Dictionary {
         protected: &mut [u8],
         mut callback: impl FnMut(usize, EntryView<'s>),
     ) {
-        self.for_each_prefix(&reading[start..], |relative_end, entry| {
+        let preference = reading[start..]
+            .starts_with("つとめ")
+            .then(|| tsutome_preference(&reading[..start]))
+            .flatten();
+        // Scheduling uses 朝一, while the standalone 朝市 remains
+        // available when talking about a market.
+        let morning = reading[start..].starts_with("あさいち")
+            && [
+                "きょうの",
+                "あしたの",
+                "あすの",
+                "あさっての",
+                "ようびの",
+                "らいしゅうの",
+            ]
+            .iter()
+            .any(|time| reading[..start].ends_with(time));
+        self.for_each_prefix(&reading[start..], |relative_end, mut entry| {
+            if morning && entry.surface == "朝一" {
+                entry.word_cost = entry.word_cost.saturating_sub(5200);
+            }
+            if preference.is_some_and(|stem| entry.surface.starts_with(stem))
+                && matches!(
+                    &reading[start..start + relative_end],
+                    "つとめ" | "つとめる" | "つとめれ" | "つとめよ"
+                )
+            {
+                entry.word_cost = entry.word_cost.saturating_sub(1800);
+            }
             protect_numeric_starts_inside_dictionary_entry(
                 reading,
                 start,
@@ -5721,9 +5878,10 @@ impl Dictionary {
     ) -> Vec<Candidate> {
         let mut candidates = Vec::<Candidate>::new();
         let mut conversions = Vec::new();
+        let greeting = self.is_kana_greeting(reading);
         let connection = self.uses_connection_costs.then(ConnectionMatrix::bundled);
         self.for_each_exact(reading, |entry| {
-            let cost = if entry.surface == reading {
+            let cost = if entry.surface == reading && !greeting {
                 LITERAL_CANDIDATE_COST
             } else {
                 // Score exact whole-reading entries with their BOS/EOS
@@ -5742,6 +5900,30 @@ impl Dictionary {
             });
         });
         let n_best = self.convert_n_best(reading, limit);
+        // Space should not force a patchwork of homophones over a
+        // well-supported all-kana grammatical phrase such as それについては.
+        let kana_phrase = n_best.first().is_some_and(|best| {
+            best.surface == reading
+                && best.segments.len() >= 3
+                && reading.chars().count() >= 6
+                && best.segments.iter().all(|s| s.surface == s.reading)
+                && best.segments.iter().any(|s| {
+                    matches!(
+                        s.reading.as_str(),
+                        "こと"
+                            | "もの"
+                            | "はず"
+                            | "ため"
+                            | "よう"
+                            | "わけ"
+                            | "について"
+                            | "ところ"
+                            | "とき"
+                            | "つもり"
+                            | "ので"
+                    )
+                })
+        });
         if let Some(best) = n_best.first() {
             let maximum_cost = best.cost.saturating_add(candidate_cost_window(reading));
             // When one strong word covers the whole reading, patchwork paths
@@ -5766,7 +5948,7 @@ impl Dictionary {
         }
 
         for conversion in conversions {
-            let cost = if conversion.surface == reading {
+            let cost = if conversion.surface == reading && !greeting && !kana_phrase {
                 LITERAL_CANDIDATE_COST
             } else {
                 ranker
@@ -7296,7 +7478,34 @@ impl ConnectionMatrix {
         }
     }
 
+    // Every engine reads the same immutable bundled matrix. Consecutive
+    // keystrokes revisit most of the same POS pairs. Keep a bounded,
+    // thread-local direct-mapped cache containing no user text.
     fn cost(self, right_id: u16, left_id: u16) -> i32 {
+        use std::cell::Cell;
+        const SLOTS: usize = 4096;
+        thread_local! {
+            static COSTS: [Cell<Option<(u16, u16, u16)>>; SLOTS] = const {
+                [const { Cell::new(None) }; SLOTS]
+            };
+        }
+        let slot = (usize::from(right_id) * 257 + usize::from(left_id)) & (SLOTS - 1);
+        COSTS.with(|costs| {
+            if let Some((right, left, value)) = costs[slot].get()
+                && right == right_id
+                && left == left_id
+            {
+                return i32::from(value);
+            }
+            let cost = self.lookup_cost(right_id, left_id);
+            if let Ok(value) = u16::try_from(cost) {
+                costs[slot].set(Some((right_id, left_id, value)));
+            }
+            cost
+        })
+    }
+
+    fn lookup_cost(self, right_id: u16, left_id: u16) -> i32 {
         let right = usize::from(right_id);
         let left = usize::from(left_id);
         if right >= self.size || left >= self.size {
@@ -8756,6 +8965,21 @@ mod tests {
 
         assert!(!entry.reading.is_heap_allocated());
         assert!(!entry.surface.is_heap_allocated());
+    }
+
+    #[test]
+    fn repeated_connection_costs_match_the_matrix_even_on_slot_collisions() {
+        let matrix = ConnectionMatrix::bundled();
+        for (right, left) in [
+            (0, 257),
+            (1, 0),
+            (0, 257),
+            (0, 257),
+            (u16::MAX, 1),
+            (1, u16::MAX),
+        ] {
+            assert_eq!(matrix.cost(right, left), matrix.lookup_cost(right, left));
+        }
     }
 
     #[test]
@@ -12380,6 +12604,55 @@ mod tests {
         // 感じ is the cheaper word; 漢字-first would need context or user
         // history, never a cost override in the bundled dictionary.
         assert_eq!(dictionary.candidates("かんじ")[0].surface, "感じ");
+    }
+
+    #[test]
+    fn numbered_headings_cover_counter_sound_changes_and_both_number_styles() {
+        let dict = Dictionary::bundled();
+        for (reading, digits, kanji) in [
+            ("だいいっしょう", "第1章", "第一章"),
+            ("だいいっせつ", "第1節", "第一節"),
+            ("だいいちじょう", "第1条", "第一条"),
+            ("だいろっかん", "第6巻", "第六巻"),
+            ("だいはっこう", "第8項", "第八項"),
+            ("だいじっかい", "第10回", "第十回"),
+            ("だいじゅういっしょう", "第11章", "第十一章"),
+            ("だいにじゅっかい", "第20回", "第二十回"),
+            ("だいきゅうじゅうきゅうわ", "第99話", "第九十九話"),
+        ] {
+            assert!(dict.has_exact_entry(reading, digits), "{reading}");
+            assert!(dict.has_exact_entry(reading, kanji), "{reading}");
+        }
+        assert!(!dict.has_exact_entry("いっしょう", "第1章"));
+        assert!(!dict.has_exact_entry("だいろっしょう", "第6章"));
+    }
+
+    #[test]
+    fn word_completion_uses_proper_prefixes_of_bundled_and_supplemental_words() {
+        let layer = DictionaryLayer::new(
+            "custom",
+            "追加",
+            vec![
+                DictionaryEntry::new("ぬぬぬぬぬ", "試験", 100),
+                DictionaryEntry::new("むむむむむ", "テスト", 6_000),
+                DictionaryEntry::new("へへへへへ", "希少", 6_001),
+            ],
+        );
+        let dictionary = Dictionary::bundled_with_layers(vec![layer]);
+        for prefix in [
+            "こうにゅ",
+            "とくちょ",
+            "ひょうじゅ",
+            "ぬぬ",
+            "ぬぬぬぬ",
+            "むむむむ",
+        ] {
+            assert!(dictionary.has_word_completion(prefix), "{prefix}");
+        }
+        for prefix in ["", "ぬ", "ぬぬぬぬぬ", "むむむ", "へへへへ"] {
+            assert!(!dictionary.has_word_completion(prefix), "{prefix}");
+        }
+        assert!(!dictionary.has_exact_entry("ぬぬぬぬ", "試験"));
     }
 
     #[test]

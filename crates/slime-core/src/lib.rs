@@ -4,6 +4,7 @@ use slime_converter::{Candidate, Conversion, Dictionary, Segment};
 use slime_romaji::RomajiComposer;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use unicode_segmentation::UnicodeSegmentation;
 
 // A stamp distinguishes edits even if the visible state returns to its old
 // value. Global stamps also keep independently edited engine clones apart.
@@ -71,6 +72,7 @@ const MAXIMUM_WORD_CHECKPOINT_EXTENSION_CHARACTERS: usize = 3;
 const MAXIMUM_WORD_CHECKPOINT_ENTRY_COST: i32 = 5_000;
 const MINIMUM_WORD_CHECKPOINT_COST_MARGIN: i32 = 500;
 const MINIMUM_SUFFIX_CONTINUITY_READING_CHARACTERS: usize = 10;
+const MAXIMUM_ALIGNED_LITERAL_TAIL_CHARACTERS: usize = 4;
 const LIVE_IMPLICIT_NUMERIC_FIXED_SEGMENT_ENTRIES: usize = 8;
 const LIVE_IMPLICIT_NUMERIC_FIXED_SEGMENT_CANDIDATES: usize = 22;
 const LIVE_IMPLICIT_NUMERIC_DIVERSITY_REPLACEMENTS: usize = 6;
@@ -2215,6 +2217,56 @@ pub struct Snapshot {
     pub selected: Option<usize>,
 }
 
+/// The next consonant narrows suggestions without changing the kana
+/// reading. Retain one positive bundled lookup per composition. Never
+/// retain history, user text, or a filtered list of pending matches.
+#[derive(Clone, Debug, Default)]
+struct WordCompletions {
+    prefix_bytes: usize,
+    entries: Vec<slime_converter::DictionaryEntry>,
+}
+
+impl WordCompletions {
+    fn lookup(
+        &mut self,
+        dictionary: &Dictionary,
+        reading: &str,
+    ) -> &[slime_converter::DictionaryEntry] {
+        if self.prefix_bytes != reading.len()
+            || self
+                .entries
+                .first()
+                .is_none_or(|e| !e.reading.starts_with(reading))
+        {
+            let entries = dictionary.word_completions(reading);
+            if entries.is_empty() {
+                // An unsuccessful full reading can still have a cached
+                // suggestion after punctuation or a particle.
+                return &[];
+            }
+            self.prefix_bytes = reading.len();
+            self.entries = entries;
+        }
+        &self.entries
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SurfaceEdit {
+    /// Delete edits marked text directly. Until the next deliberate input,
+    /// neither a dictionary refresh nor a delayed scorer may rewrite it.
+    prefix: String,
+    /// Removing an unresolved consonant must not re-rank the preceding
+    /// composition. Keep its original reading for the next keystroke.
+    removed_consonant: bool,
+}
+
+impl SurfaceEdit {
+    fn blocks_ranking(&self) -> bool {
+        self.removed_consonant || !self.prefix.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SlimeEngine {
     live_generation: u64,
@@ -2240,6 +2292,8 @@ pub struct SlimeEngine {
     preferences: EnginePreferences,
     live_preview: Option<LivePreview>,
     live_preview_suppressed: bool,
+    edit: SurfaceEdit,
+    word_completions: WordCompletions,
     delayed_live_ranking: DelayedLiveRankingAvailability,
     /// The prior reading was a prefix-fragile exact word intentionally left
     /// literal for delayed ranking. This is separate from `live_preview` so
@@ -2307,6 +2361,8 @@ impl SlimeEngine {
             preferences: EnginePreferences::default(),
             live_preview: None,
             live_preview_suppressed: false,
+            edit: SurfaceEdit::default(),
+            word_completions: WordCompletions::default(),
             delayed_live_ranking: DelayedLiveRankingAvailability::Unavailable,
             deferred_fragile_reading: None,
             live_instability_guard: None,
@@ -3867,6 +3923,7 @@ impl SlimeEngine {
             || self.preferences.private_mode
             || self.phase() != Phase::Composing
             || self.live_preview_suppressed
+            || self.edit.blocks_ranking()
             || !self.romaji.pending().is_empty()
             || self
                 .live_preview
@@ -3876,8 +3933,17 @@ impl SlimeEngine {
             return None;
         }
         let resolved_reading = self.resolved_reading();
+        if (live_conversion::short_nasal(&resolved_reading)
+            || (live_conversion::single_mora(&resolved_reading)
+                && self.complete_raw_input().is_some_and(str::is_ascii)))
+            && self.session_history.previous_surface().is_none()
+        {
+            return None;
+        }
         let preview = self.live_preview.as_ref();
-        if preview.is_some_and(|preview| preview.reading != resolved_reading) {
+        if preview.is_some_and(|preview| {
+            preview.reading != resolved_reading || self.nasal_preview(preview).is_some()
+        }) {
             return None;
         }
 
@@ -3984,6 +4050,7 @@ impl SlimeEngine {
             || self.preferences.private_mode
             || self.phase() != Phase::Composing
             || self.live_preview_suppressed
+            || self.edit.blocks_ranking()
             || !self.romaji.pending().is_empty()
             || self.resolved_reading() != snapshot.resolved_reading
             || !snapshot.request_matches_ranking_scope(request)
@@ -4108,6 +4175,10 @@ impl SlimeEngine {
     }
 
     fn handle_character(&mut self, character: char) -> Vec<SlimeAction> {
+        // Kana left by Delete is already a valid reading. Keep kanji
+        // fragments outside the converter and out of the learning data.
+        self.edit.removed_consonant = false;
+        self.resume_edited_kana();
         let mut actions = Vec::with_capacity(4);
         let had_completions = self.candidate_kind == Some(CandidateKind::Completion);
         if self.phase() == Phase::Converting || self.transformed_surface.is_some() {
@@ -4124,7 +4195,7 @@ impl SlimeEngine {
                 self.record_recent_live_selection(&reading, &committed);
             }
             self.record_conversion_history(&reading, &committed);
-            actions.push(SlimeAction::Commit(committed));
+            actions.push(SlimeAction::Commit(self.with_edited_prefix(committed)));
             self.clear_composition();
             actions.push(SlimeAction::HideCandidates);
         } else if had_completions {
@@ -4158,7 +4229,19 @@ impl SlimeEngine {
         actions
     }
 
+    fn resume_edited_kana(&mut self) {
+        if !self.edit.prefix.is_empty()
+            && self.reading.is_empty()
+            && self.edit.prefix.chars().all(is_hiragana_or_mark)
+        {
+            self.reading = std::mem::take(&mut self.edit.prefix);
+            self.raw_input = None;
+        }
+    }
+
     fn start_or_cycle_conversion(&mut self) -> Vec<SlimeAction> {
+        self.edit.removed_consonant = false;
+        self.resume_edited_kana();
         let mut actions = Vec::with_capacity(3);
         if matches!(
             self.candidate_kind,
@@ -4180,6 +4263,9 @@ impl SlimeEngine {
 
         self.reading.push_str(&self.romaji.flush());
         if self.reading.is_empty() {
+            if !self.edit.prefix.is_empty() {
+                return self.commit();
+            }
             return vec![SlimeAction::ForwardKey];
         }
 
@@ -4940,9 +5026,7 @@ impl SlimeEngine {
             actions.push(self.segmented_preedit_action());
         } else if self.candidate_kind == Some(CandidateKind::Conversion) || self.completion_selected
         {
-            actions.push(SlimeAction::UpdatePreedit(
-                self.selected_candidate().to_owned(),
-            ));
+            actions.push(SlimeAction::UpdatePreedit(self.preedit()));
         }
         actions.push(SlimeAction::ShowCandidates {
             candidates: self.displayed_candidates(),
@@ -5061,7 +5145,8 @@ impl SlimeEngine {
         // Capture the exact marked text before flushing pending romaji. Live
         // conversion may intentionally retain a converted prefix and a
         // literal suffix, and Enter must commit exactly what was visible.
-        let displayed = self.preedit();
+        let displayed = self.tail_preedit();
+        let prefix_len = self.reading.len();
         self.reading.push_str(&self.romaji.flush());
         let used_conversion = matches!(
             self.candidate_kind,
@@ -5080,20 +5165,22 @@ impl SlimeEngine {
             displayed
         };
 
-        if committed.is_empty() {
+        if committed.is_empty() && self.edit.prefix.is_empty() {
             return vec![SlimeAction::ForwardKey];
         }
 
         let reading = self.reading.clone();
         if used_completion {
-            self.record_completion_history(&reading, &committed);
+            self.record_completion_history(&reading[..prefix_len], &committed);
         } else if used_conversion {
             let learning_reading = self.selected_learning_reading().to_owned();
             if used_explicit_whole_phrase_choice {
                 self.record_recent_live_selection(&learning_reading, &committed);
             }
             self.record_conversion_history(&learning_reading, &committed);
-        } else {
+        }
+        let committed = self.with_edited_prefix(committed);
+        if !used_completion && !used_conversion {
             // Live conversion is an implicit presentation decision, not an
             // explicit candidate choice. Learning it would let an unnoticed
             // mistake immediately override the confidence gate next time. It
@@ -5124,7 +5211,10 @@ impl SlimeEngine {
             return vec![SlimeAction::UpdatePreedit(self.preedit())];
         }
 
-        if self.reading.is_empty() && self.romaji.pending().is_empty() {
+        if self.edit.prefix.is_empty()
+            && self.reading.is_empty()
+            && self.romaji.pending().is_empty()
+        {
             return vec![SlimeAction::ForwardKey];
         }
 
@@ -5132,7 +5222,62 @@ impl SlimeEngine {
         vec![SlimeAction::Clear]
     }
 
+    fn delete_pending_consonant(&mut self) -> Vec<SlimeAction> {
+        self.romaji.backspace();
+        if let Some(raw) = &mut self.raw_input {
+            raw.pop();
+        }
+        let mut actions = Vec::with_capacity(2);
+        if self.candidate_kind.is_some() {
+            self.clear_candidates();
+            actions.push(SlimeAction::HideCandidates);
+        }
+        self.edit.removed_consonant = true;
+        let text = self.preedit();
+        if text.is_empty() {
+            self.clear_composition();
+            actions.push(SlimeAction::Clear);
+        } else {
+            actions.push(SlimeAction::UpdatePreedit(text));
+        }
+        actions
+    }
+
     fn backspace(&mut self) -> Vec<SlimeAction> {
+        // A pending consonant still belongs to the romaji composer. A
+        // displayed ん (including nn) or converted word belongs to the
+        // visible text, regardless of the number of underlying keystrokes.
+        if self.preferences.live_conversion
+            && !self.live_preview_suppressed
+            && self.transformed_surface.is_none()
+            && self.candidate_kind != Some(CandidateKind::SegmentedConversion)
+        {
+            let mut displayed = self.preedit();
+            let pending = self.romaji.pending();
+            if !pending.is_empty() && !self.completion_selected && displayed.ends_with(pending) {
+                return self.delete_pending_consonant();
+            }
+            if let Some((offset, _)) = displayed.grapheme_indices(true).next_back() {
+                displayed.truncate(offset);
+                let had_candidates = self.candidate_kind.is_some();
+                self.clear_composition();
+                let mut actions = Vec::with_capacity(2);
+                if had_candidates {
+                    actions.push(SlimeAction::HideCandidates);
+                }
+                if displayed.is_empty() {
+                    actions.push(SlimeAction::Clear);
+                } else {
+                    // A cut through a compound has no reliable kana boundary.
+                    // Retain its exact surface as literal input, just as if
+                    // pasted, without inventing a reading for history.
+                    self.edit.prefix.clone_from(&displayed);
+                    actions.push(SlimeAction::UpdatePreedit(displayed));
+                }
+                return actions;
+            }
+        }
+
         if self.phase() == Phase::Converting || self.transformed_surface.is_some() {
             self.clear_candidates();
             self.transformed_surface = None;
@@ -5172,7 +5317,59 @@ impl SlimeEngine {
             .filter(|raw_input| !raw_input.is_empty())
     }
 
+    // Only change what is shown. Leaving the lattice checkpoint intact
+    // lets the next vowel, particle or word resolve the ambiguity normally.
+    fn nasal_preview(&self, preview: &LivePreview) -> Option<String> {
+        let reading = &preview.reading;
+        let extends_nasal = reading
+            .strip_suffix(is_hiragana)
+            .is_some_and(live_conversion::short_nasal);
+        if !(reading.ends_with('ん') || extends_nasal)
+            || !preview.surface.contains(is_kanji_character)
+            || self
+                .user_data
+                .exact_dictionary_surfaces(reading)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        if live_conversion::short_nasal(reading)
+            && (!self.romaji.pending().is_empty()
+                || self.session_history.previous_surface().is_none())
+        {
+            return Some(reading.clone());
+        }
+        // Once nn has resolved, a lone kana after a single kanji can
+        // still be the beginning of a compound (感け → 関係).
+        if extends_nasal
+            && let Some(last) = reading.chars().next_back()
+            && !is_live_boundary_particle_character(last)
+            && preview
+                .surface
+                .strip_suffix(last)
+                .is_some_and(|stem| stem.chars().count() == 1)
+            && self.dictionary.has_word_completion(reading)
+            && !self.dictionary.has_exact_entry(reading, &preview.surface)
+        {
+            return Some(reading.clone());
+        }
+        let (prefix, tail) = live_conversion::nasal_tail(reading, &preview.surface)?;
+        Some(joined_live_surface(prefix, tail))
+    }
+
+    fn with_edited_prefix(&self, mut tail: String) -> String {
+        if !self.edit.prefix.is_empty() {
+            tail.insert_str(0, &self.edit.prefix);
+        }
+        tail
+    }
+
     fn preedit(&self) -> String {
+        self.with_edited_prefix(self.tail_preedit())
+    }
+
+    fn tail_preedit(&self) -> String {
         if let Some(transformed) = &self.transformed_surface {
             return transformed.clone();
         }
@@ -5188,18 +5385,31 @@ impl SlimeEngine {
         if let Some(preview) = &self.live_preview
             && !self.live_preview_suppressed
         {
-            let resolved = self.resolved_reading();
-            if resolved == preview.reading {
-                return preview.surface.clone();
+            // Pending consonants do not change the reading. Only n/nn
+            // can finish a kana on flush. Avoid cloning the composer and
+            // rebuilding the full string just to compare a suffix.
+            let covered = preview.reading.strip_prefix(&self.reading);
+            if matches!(
+                (self.romaji.pending(), covered),
+                ("", Some("")) | ("n" | "nn", Some("ん"))
+            ) {
+                return self
+                    .nasal_preview(preview)
+                    .unwrap_or_else(|| preview.surface.clone());
             }
 
             // Keep the surface only while the next kana is still pending.
             // Once a vowel resolves the suffix, the whole reading is ranked
             // again, so a stale segmentation can never leak into the result.
-            if !self.romaji.pending().is_empty() && self.reading == preview.reading {
-                let mut preedit =
-                    String::with_capacity(preview.surface.len() + self.romaji.preview().len());
-                preedit.push_str(&preview.surface);
+            if (self.edit.removed_consonant || !self.romaji.pending().is_empty())
+                && let Some(tail @ ("" | "っ")) = self.reading.strip_prefix(&preview.reading)
+            {
+                let mut preedit = String::with_capacity(
+                    preview.surface.len() + tail.len() + self.romaji.preview().len(),
+                );
+                let protected = self.nasal_preview(preview);
+                preedit.push_str(protected.as_ref().unwrap_or(&preview.surface));
+                preedit.push_str(tail);
                 preedit.push_str(self.romaji.preview());
                 return preedit;
             }
@@ -5234,7 +5444,7 @@ impl SlimeEngine {
     }
 
     fn segmented_preedit_action(&self) -> SlimeAction {
-        let selection_start = self.segments[..self.active_segment]
+        let selection_start: usize = self.segments[..self.active_segment]
             .iter()
             .map(|segment| segment.surface.encode_utf16().count())
             .sum();
@@ -5243,8 +5453,8 @@ impl SlimeEngine {
             .encode_utf16()
             .count();
         SlimeAction::UpdateSegmentedPreedit {
-            text: self.segmented_surface(),
-            selection_start,
+            text: self.with_edited_prefix(self.segmented_surface()),
+            selection_start: selection_start + self.edit.prefix.encode_utf16().count(),
             selection_length,
         }
     }
@@ -5262,6 +5472,9 @@ impl SlimeEngine {
     fn clear_composition(&mut self) {
         self.romaji.clear();
         self.reading.clear();
+        self.edit.prefix.clear();
+        self.word_completions = WordCompletions::default();
+        self.edit.removed_consonant = false;
         self.raw_input.get_or_insert_default().clear();
         self.live_preview = None;
         self.live_preview_suppressed = false;
@@ -5307,30 +5520,74 @@ impl SlimeEngine {
         resolved
     }
 
+    fn pending_keeps_current_preview(&self, pending: &str) -> bool {
+        let Some(preview) = &self.live_preview else {
+            return false;
+        };
+        if pending.is_empty() {
+            return false;
+        }
+        if self.reading != preview.reading {
+            // Doubled consonants commit っ and keep the consonant pending.
+            return self.reading.strip_prefix(&preview.reading) == Some("っ");
+        }
+        // A single n can still start a new syllable. Do not let a
+        // speculative ん swallow a closed particle (今日は → 共犯) or
+        // double an explicit ん. Words like 日本 can still finish on n.
+        match pending {
+            "n" => {
+                self.reading.ends_with('ん')
+                    || preview.sealable_bunsetsu
+                    || preview.surface.ends_with("です")
+                    || preview.surface.ends_with("ます")
+                    || preview.surface.ends_with('て')
+            }
+            "nn" => false,
+            _ => true,
+        }
+    }
+
     fn refresh_live_preview(&mut self) {
         if !self.preferences.live_conversion {
             self.live_preview = None;
             return;
         }
 
-        // After an explicit `nn` has resolved to `ん`, the next `n` starts a
-        // possible `な`/`に`/`ぬ`/`ね`/`の` syllable. Flushing that pending
-        // key for speculative live conversion would create a phantom second
-        // `ん` and can replace a stable preview with an unrelated candidate
-        // (for example ライブ変換 -> ライブ返還ン while typing 変換の).
-        // Keep the existing preview until the following vowel resolves the
-        // actual kana, then evaluate the full reading below on the next key.
-        if self.romaji.pending() == "n"
-            && self.reading.ends_with('ん')
-            && self
-                .live_preview
-                .as_ref()
-                .is_some_and(|preview| preview.reading == self.reading)
-        {
+        let pending = self.romaji.pending();
+        if self.pending_keeps_current_preview(pending) {
             return;
         }
 
-        let resolved = self.resolved_reading();
+        // When n becomes ny, undo the speculative ん. Only the actual kana
+        // participate in conversion, and preedit appends the pending letters.
+        let resolved = if pending == "ny"
+            || (!pending.is_empty()
+                && self.reading.ends_with('ん')
+                && self
+                    .live_preview
+                    .as_ref()
+                    .is_some_and(|p| self.reading.strip_prefix(&p.reading) == Some("ん")))
+        {
+            self.reading.clone()
+        } else {
+            self.resolved_reading()
+        };
+        // Do not spend a lattice search on a provisional ん or turn
+        // kan into 感 for a single frame. Keep the composer editable.
+        if ((pending == "n" && live_conversion::short_nasal(&resolved))
+            || (pending.is_empty()
+                && live_conversion::single_mora(&resolved)
+                && resolved.chars().nth(1).is_some()
+                && self.complete_raw_input().is_some_and(str::is_ascii)))
+            && self
+                .user_data
+                .exact_dictionary_surfaces(&resolved)
+                .next()
+                .is_none()
+        {
+            self.set_live_soft_checkpoint_preview(&resolved, resolved.clone());
+            return;
+        }
         self.live_instability_guard = self.live_instability_guard.take().filter(|guard| {
             resolved.starts_with(&guard.rolled_back_reading)
                 && resolved
@@ -5349,20 +5606,34 @@ impl SlimeEngine {
         }
 
         if can_evaluate {
-            if let Some(previous) = previous.as_ref()
+            let updated = if let Some(previous) = previous.as_ref()
                 && let Some(prefix) = previous.stable_prefix.as_ref()
                 && let Some(target_reading) = resolved.strip_prefix(&prefix.reading)
             {
                 self.refresh_live_suffix_preview(previous, prefix, &resolved, target_reading);
+                true
+            } else {
+                self.refresh_full_live_preview(previous.as_ref(), &resolved)
+                    || self.apply_live_fallback_preview(previous.as_ref(), &resolved)
+            };
+            if updated {
+                // A speculative n adds no evidence if it stays literal or
+                // turns a completed kanji word into a katakana fragment
+                // (代表者 → 代表シャン). Keep the actual kana preview,
+                // including its boundaries, until the syllable resolves.
+                if self.romaji.pending() == "n"
+                    && let Some(old) = previous.as_ref()
+                    && old.reading == self.reading
+                    && old.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
+                    && let Some(new) = self.live_preview.as_ref()
+                    && (new.surface.ends_with('ん')
+                        || (new.surface.ends_with('ン')
+                            && old.surface.ends_with(is_kanji_character)))
+                {
+                    self.live_preview = previous;
+                }
                 return;
             }
-            if self.refresh_full_live_preview(previous.as_ref(), &resolved) {
-                return;
-            }
-        }
-
-        if can_evaluate && self.apply_live_fallback_preview(previous.as_ref(), &resolved) {
-            return;
         }
 
         // A pending romaji suffix (`n`, `k`, `sh`, ...) has not extended the
@@ -5414,9 +5685,12 @@ impl SlimeEngine {
             protected_pending_prefix_surface,
         );
         self.apply_live_instability_guard_to_decision(&mut decision);
-        if pending_prefix
-            .as_ref()
-            .is_some_and(|prefix| self.apply_live_katakana_crossing(previous, resolved, prefix))
+        // A lower katakana path must not displace the dictionary's
+        // confirmed extension of a kana phrase (ご連絡ありがとうございます).
+        if !matches!(&decision, LiveConversionDecision::StableExtension(_))
+            && pending_prefix
+                .as_ref()
+                .is_some_and(|prefix| self.apply_live_katakana_crossing(previous, resolved, prefix))
         {
             return true;
         }
@@ -5443,6 +5717,7 @@ impl SlimeEngine {
                 }
                 if let Some(prefix) = pending_prefix.as_ref()
                     && !surface.text.starts_with(&prefix.surface)
+                    && !extends_repaired_pending_prefix(previous, prefix, resolved, &surface.text)
                 {
                     self.set_live_pending_literal_preview(resolved.to_owned(), prefix.clone());
                     return true;
@@ -5476,18 +5751,21 @@ impl SlimeEngine {
                     boundary_fallback,
                     &surface,
                 ),
-            LiveConversionDecision::Ambiguous(surface) => self.set_unconfident_full_live_preview(
-                previous,
-                resolved,
-                pending_prefix,
-                boundary_fallback,
-                Some(&surface),
-            ),
+            LiveConversionDecision::Ambiguous(surface, aligned) => self
+                .set_unconfident_full_live_preview(
+                    previous,
+                    resolved,
+                    pending_prefix,
+                    boundary_fallback,
+                    Some(&surface),
+                    aligned,
+                ),
             LiveConversionDecision::Literal => self.set_unconfident_full_live_preview(
                 previous,
                 resolved,
                 pending_prefix,
                 boundary_fallback,
+                None,
                 None,
             ),
         }
@@ -5560,6 +5838,7 @@ impl SlimeEngine {
             pending_prefix,
             boundary_fallback,
             Some(surface),
+            None,
         )
     }
 
@@ -5575,7 +5854,9 @@ impl SlimeEngine {
             *decision = LiveConversionDecision::Literal;
         } else if matches!(
             decision,
-            LiveConversionDecision::Confident(_) | LiveConversionDecision::StableExtension(_)
+            LiveConversionDecision::Confident(_)
+                | LiveConversionDecision::StableExtension(_)
+                | LiveConversionDecision::ProtectedLiteral(_)
         ) {
             self.live_instability_guard = None;
         }
@@ -5588,6 +5869,7 @@ impl SlimeEngine {
         pending_prefix: Option<LiveStablePrefix>,
         boundary_fallback: Option<LiveStablePrefix>,
         ambiguous_surface: Option<&str>,
+        aligned: Option<live_conversion::AlignedPrefix>,
     ) -> bool {
         if let (Some(prefix), Some(surface)) = (pending_prefix.as_ref(), ambiguous_surface)
             && self.ambiguous_pending_surface_has_confident_whole_word_suffix(
@@ -5622,6 +5904,19 @@ impl SlimeEngine {
             )
         {
             self.set_live_ambiguous_continuity_preview(resolved, surface, prefix, close_path);
+            return true;
+        }
+        if let Some(previous) = previous
+            && let Some(aligned) = aligned
+            && let Some(surface) =
+                supported_pending_extension(previous, pending_prefix.as_ref(), resolved, aligned)
+        {
+            self.set_live_lattice_fallback(
+                Some(previous),
+                resolved.to_owned(),
+                surface,
+                pending_prefix,
+            );
             return true;
         }
         let Some(pending_prefix) = pending_prefix else {
@@ -6640,16 +6935,20 @@ impl SlimeEngine {
         local_decision: &LiveConversionDecision,
     ) -> Option<LiveConversionDecision> {
         let local_surface = live_decision_surface(local_decision, target_reading);
-        if !surface_has_fragmented_literal_leading_edge(target_reading, local_surface) {
-            return None;
-        }
-        let local_conversion = self
-            .dictionary
-            .convert_n_best(target_reading, LIVE_FRAGMENTED_SUFFIX_PATH_LIMIT)
-            .into_iter()
-            .find(|conversion| conversion.surface == local_surface)?;
-        if !conversion_has_fragmented_literal_leading_edge(&local_conversion) {
-            return None;
+        // The noun before に distinguishes a workplace from an effort.
+        // A suffix-only search has discarded exactly that information.
+        if !(prefix.reading.ends_with('に') && target_reading.starts_with("つとめ")) {
+            if !surface_has_fragmented_literal_leading_edge(target_reading, local_surface) {
+                return None;
+            }
+            let local_conversion = self
+                .dictionary
+                .convert_n_best(target_reading, LIVE_FRAGMENTED_SUFFIX_PATH_LIMIT)
+                .into_iter()
+                .find(|conversion| conversion.surface == local_surface)?;
+            if !conversion_has_fragmented_literal_leading_edge(&local_conversion) {
+                return None;
+            }
         }
 
         // A stable surface boundary is only a display boundary; resetting the
@@ -6708,7 +7007,7 @@ impl SlimeEngine {
                     prefix_fragile: true,
                 })
             }
-            LiveConversionDecision::Ambiguous(_) => {
+            LiveConversionDecision::Ambiguous(..) => {
                 LiveConversionDecision::LatticeFallback(live_conversion::Surface {
                     text: repaired_target,
                     ends_bunsetsu: false,
@@ -6734,6 +7033,83 @@ impl SlimeEngine {
                 false
             });
         selected
+    }
+
+    /// Return only validated surface/reading boundaries. A character
+    /// offset in the display is not a kana offset in the original reading.
+    fn completion_boundary(&self, reading: &str) -> Option<(&str, usize)> {
+        let preview = self.live_preview.as_ref()?;
+        if self.live_preview_suppressed || reading.len() < 6 * 'あ'.len_utf8() {
+            return None;
+        }
+        if let Some((index, ch)) = reading.rmatch_indices(is_live_fallback_boundary).next()
+            && let Some((end, _)) = preview
+                .surface
+                .rmatch_indices(is_live_fallback_boundary)
+                .next()
+            && preview.surface[end..].starts_with(ch)
+        {
+            return Some((&preview.surface[..end + ch.len()], index + ch.len()));
+        }
+        [
+            preview.stable_prefix.as_ref(),
+            preview.pending_prefix.as_ref(),
+            preview.fallback_prefix.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|p| {
+            live_prefix_ends_particle(p)
+                && reading.starts_with(&p.reading)
+                && preview.surface.starts_with(&p.surface)
+                && reading.len() >= p.reading.len() + 3 * 'あ'.len_utf8()
+        })
+        .max_by_key(|p| p.reading.len())
+        .map(|p| (p.surface.as_str(), p.reading.len()))
+    }
+
+    fn suggest_words(&mut self, suggestions: &mut Vec<String>, after_boundary: bool) {
+        let (lead_len, reading_start) = if after_boundary {
+            let Some((lead, start)) = self.completion_boundary(&self.reading) else {
+                return;
+            };
+            (lead.len(), start)
+        } else {
+            (0, 0)
+        };
+        let reading = &self.reading[reading_start..];
+        let pending = self.romaji.pending();
+        let entries = self.word_completions.lookup(&self.dictionary, reading);
+        if entries.is_empty() {
+            return;
+        }
+        let (lead, tail) = self
+            .live_preview
+            .as_ref()
+            .map_or(("", ""), |p| p.surface.split_at(lead_len));
+        let preserve_word = !lead.is_empty() && tail.ends_with(is_kanji_character);
+        let continuations =
+            (!pending.is_empty()).then(|| slime_romaji::kana_continuations(pending));
+        for entry in entries {
+            // Extend a converted word rather than swapping it for a
+            // different homophone (住所 → 重症).
+            if preserve_word && !entry.surface.starts_with(tail) {
+                continue;
+            }
+            let remaining = &entry.reading[reading.len()..];
+            let matches_pending = pending.is_empty()
+                || (pending == "nn" && remaining.starts_with('ん'))
+                || continuations
+                    .clone()
+                    .is_some_and(|mut iter| iter.any(|kana| remaining.starts_with(kana)));
+            if !matches_pending {
+                continue;
+            }
+            push_unique(suggestions, joined_live_surface(lead, &entry.surface));
+            if suggestions.len() == 3 {
+                break;
+            }
+        }
     }
 
     fn refresh_completion_actions(&mut self, include_preedit: bool) -> Vec<SlimeAction> {
@@ -6776,6 +7152,12 @@ impl SlimeEngine {
                 push_unique(&mut suggestions, surface);
                 if suggestions.len() == 9 {
                     break;
+                }
+            }
+            if suggestions.is_empty() {
+                self.suggest_words(&mut suggestions, false);
+                if suggestions.is_empty() {
+                    self.suggest_words(&mut suggestions, true);
                 }
             }
         }
@@ -6981,6 +7363,32 @@ impl SlimeEngine {
             return;
         }
         let Some(reading) = self.user_data.promote_completion(prefix, surface) else {
+            // Never learn the typed prefix as a reading of a longer word.
+            if let Some(entry) = self
+                .dictionary
+                .word_completions(prefix)
+                .iter()
+                .find(|entry| entry.surface == surface)
+            {
+                self.user_data.record(&entry.reading, surface);
+                self.session_history.record_commit(&entry.reading, surface);
+                return;
+            }
+            // A suggestion after a boundary completed just the last
+            // word. Remember that word with its full reading, never a
+            // truncated prefix or an inferred reading of the whole phrase.
+            if let Some((lead, offset)) = self.completion_boundary(prefix)
+                && let Some(tail) = surface.strip_prefix(lead)
+                && let Some(entry) = self
+                    .dictionary
+                    .word_completions(&prefix[offset..])
+                    .into_iter()
+                    .find(|entry| entry.surface == tail)
+            {
+                self.user_data.record(&entry.reading, tail);
+                self.session_history.record_transient_surface(surface);
+                return;
+            }
             // English reverse matches have no history entry yet; learn the
             // mangled reading so plain history completion covers it next time.
             if let Some(key) = english_reverse::surface_key(surface)
@@ -8948,6 +9356,16 @@ fn live_suffix_context<'a>(
         .then(|| eligible_live_pending_prefix(previous))
         .flatten()
         .or_else(|| previous.pending_prefix.clone());
+    // Small kana attach to the preceding mora. A tentative word ending
+    // before one (小売 + ゅ) cannot be a boundary. Retain the older stable
+    // prefix while the suffix is re-evaluated as a whole.
+    let pending_prefix = pending_prefix.filter(|pending| {
+        !pending
+            .reading
+            .strip_prefix(&prefix.reading)
+            .and_then(|part| target_reading.strip_prefix(part))
+            .is_some_and(|rest| rest.starts_with(['ゃ', 'ゅ', 'ょ']))
+    });
     let previous_target_reading = previous
         .reading
         .strip_prefix(&prefix.reading)
@@ -9001,7 +9419,7 @@ fn live_target_decision(
             kind: LiveTargetDecisionKind::LatticeFallback,
         },
         LiveConversionDecision::DeferredFragile(_)
-        | LiveConversionDecision::Ambiguous(_)
+        | LiveConversionDecision::Ambiguous(..)
         | LiveConversionDecision::Literal => LiveTargetDecision {
             surface: target_reading.to_owned(),
             ends_bunsetsu: false,
@@ -9019,11 +9437,29 @@ fn live_suffix_continuity_decision(
     resolved: &str,
     decision: &LiveConversionDecision,
 ) -> Option<LiveTargetDecision> {
-    let LiveConversionDecision::Ambiguous(best) = decision else {
+    let LiveConversionDecision::Ambiguous(best, aligned) = decision else {
         return None;
     };
     Some(LiveTargetDecision {
-        surface: supported_live_suffix_extension(previous, prefix, resolved, best)?,
+        surface: supported_live_suffix_extension(previous, prefix, resolved, best).or_else(
+            || {
+                let aligned = (*aligned)?;
+                let previous_target = previous.surface.strip_prefix(&prefix.surface)?;
+                if previous.prefix_fragile
+                    || previous.sealable_bunsetsu
+                    || previous.pending_prefix.is_some()
+                    || !previous_target.starts_with(best.get(..aligned.surface_end)?)
+                {
+                    return None;
+                }
+                aligned_literal_extension(
+                    previous_target,
+                    previous.reading.strip_prefix(&prefix.reading)?,
+                    resolved.strip_prefix(&prefix.reading)?,
+                    aligned,
+                )
+            },
+        )?,
         ends_bunsetsu: false,
         kind: LiveTargetDecisionKind::SuffixContinuity,
     })
@@ -9243,7 +9679,7 @@ fn live_decision_surface<'a>(decision: &'a LiveConversionDecision, literal: &'a 
         LiveConversionDecision::ProtectedLiteral(surface)
         | LiveConversionDecision::Continuity(surface)
         | LiveConversionDecision::DeferredFragile(surface)
-        | LiveConversionDecision::Ambiguous(surface) => surface,
+        | LiveConversionDecision::Ambiguous(surface, _) => surface,
         LiveConversionDecision::Literal => literal,
     }
 }
@@ -9256,7 +9692,7 @@ fn live_decision_candidate_surface(decision: &LiveConversionDecision) -> Option<
         LiveConversionDecision::ProtectedLiteral(surface)
         | LiveConversionDecision::Continuity(surface)
         | LiveConversionDecision::DeferredFragile(surface)
-        | LiveConversionDecision::Ambiguous(surface) => Some(surface),
+        | LiveConversionDecision::Ambiguous(surface, _) => Some(surface),
         LiveConversionDecision::Literal => None,
     }
 }
@@ -9304,15 +9740,15 @@ fn conversion_has_fragmented_literal_leading_edge(conversion: &Conversion) -> bo
 }
 
 fn live_boundary_may_continue_word(preview: &LivePreview, resolved_reading: &str) -> bool {
-    // Particle-looking edges can still belong to a longer word: とこ may
-    // continue ところ, and でき may continue できない. Keep the boundary
-    // open without forcing either surface.
+    // Particle-looking edges can still belong to a longer word: と may
+    // continue とき or ところ, and で may continue できない. Keep the
+    // boundary open without forcing either surface.
     let Some(suffix) = resolved_reading.strip_prefix(&preview.reading) else {
         return false;
     };
     (preview.reading.ends_with('と')
         && preview.surface.ends_with('と')
-        && (suffix.starts_with('ら') || suffix.starts_with('こ')))
+        && (suffix.starts_with('ら') || suffix.starts_with('こ') || suffix.starts_with('き')))
         || (preview.reading.ends_with('や')
             && preview.surface.ends_with('や')
             && suffix.chars().count() == 1)
@@ -9372,6 +9808,119 @@ fn eligible_live_pending_prefix(preview: &LivePreview) -> Option<LiveStablePrefi
             .is_some_and(is_live_fallback_boundary)
         && (!contains_decimal_digit(&preview.surface) || contains_decimal_digit(&preview.reading)))
     .then(|| live_stable_prefix(preview))
+}
+
+fn extends_repaired_pending_prefix(
+    previous: Option<&LivePreview>,
+    pending: &LiveStablePrefix,
+    reading: &str,
+    surface: &str,
+) -> bool {
+    previous.is_some_and(|p| {
+        !p.surface.starts_with(&pending.surface)
+            && is_one_kana_extension(&p.reading, reading)
+            && surface.starts_with(&p.surface)
+    })
+}
+
+/// Only reuse a complete dictionary prefix if the entire rest of the
+/// previous display is exactly the unconverted reading. Never splice a
+/// different conversion onto the new tail or promote it to a boundary.
+fn aligned_literal_extension(
+    previous: &str,
+    previous_reading: &str,
+    reading: &str,
+    aligned: live_conversion::AlignedPrefix,
+) -> Option<String> {
+    let prefix = previous.get(..aligned.surface_end)?;
+    let tail = reading.get(aligned.reading_end..)?;
+    // The final vowel in kyu appends きゅ in a single event.
+    let mut added = reading.strip_prefix(previous_reading)?.chars();
+    let first = added.next()?;
+    if !is_hiragana_or_mark(first)
+        || !matches!(
+            added.next(),
+            None | Some('ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ')
+        )
+        || added.next().is_some()
+        || tail.chars().count() > MAXIMUM_ALIGNED_LITERAL_TAIL_CHARACTERS
+        || !tail.chars().all(is_hiragana_or_mark)
+        || previous.get(aligned.surface_end..)? != previous_reading.get(aligned.reading_end..)?
+        || (!aligned.starts_with_month
+            && (contains_decimal_digit(prefix)
+                || prefix
+                    .chars()
+                    .filter(|&c| is_live_converted_character(c))
+                    .count()
+                    < MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS))
+    {
+        return None;
+    }
+    Some(joined_live_surface(prefix, tail))
+}
+
+/// A particle-looking edge can survive as pending long after a compound
+/// replaced it (熊本が → 熊本学園大学). Do not resurrect that old split
+/// when the current winner still supports the longer displayed spelling.
+fn supported_pending_extension(
+    previous: &LivePreview,
+    pending: Option<&LiveStablePrefix>,
+    reading: &str,
+    aligned: live_conversion::AlignedPrefix,
+) -> Option<String> {
+    if previous.prefix_fragile {
+        return None;
+    }
+    let prefix = previous.surface.get(..aligned.surface_end)?;
+    // A pending particle must still be open to reanalysis while the
+    // word to its right is short (バスがくしろえ).
+    let past_pending = pending.is_none_or(|p| {
+        !previous.surface.starts_with(&p.surface)
+            || previous
+                .reading
+                .strip_prefix(&p.reading)
+                .is_some_and(|rest| {
+                    rest.chars().count() >= MINIMUM_AMBIGUOUS_CONTINUITY_READING_CHARACTERS
+                })
+    });
+    if past_pending
+        && !previous.sealable_bunsetsu
+        && let Some(surface) =
+            aligned_literal_extension(&previous.surface, &previous.reading, reading, aligned)
+    {
+        return Some(surface);
+    }
+    // The previous spelling and the new winning path agree on a
+    // mixed-script phrase. A homophone in the next word (振り子 → 振込)
+    // should not revert that phrase to kana. Keep the tail unsealed.
+    if pending.is_none()
+        && previous.fallback_prefix.is_none()
+        && !previous.sealable_bunsetsu
+        && prefix.ends_with(is_hiragana)
+        && prefix.contains(is_kanji_character)
+        && !contains_decimal_digit(prefix)
+        && prefix.chars().count() >= 2
+        && is_one_kana_extension(&previous.reading, reading)
+        && let Some(tail) = reading.get(aligned.reading_end..)
+        && (2..=5).contains(&tail.chars().count())
+        && tail.chars().all(is_hiragana_or_mark)
+    {
+        return Some(joined_live_surface(prefix, tail));
+    }
+    let pending = pending?;
+    if !is_one_kana_extension(&previous.reading, reading)
+        || previous.surface.starts_with(&pending.surface)
+        || contains_decimal_digit(&previous.surface)
+        || prefix.chars().count()
+            < pending.surface.chars().count() + MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
+        || !prefix.contains(is_live_converted_character)
+    {
+        return None;
+    }
+    Some(joined_live_surface(
+        prefix,
+        reading.get(aligned.reading_end..)?,
+    ))
 }
 
 fn pending_live_prefix(previous: Option<&LivePreview>, resolved: &str) -> Option<LiveStablePrefix> {
@@ -10380,6 +10929,583 @@ mod tests {
         );
     }
 
+    fn live_test_engine() -> SlimeEngine {
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            ..EnginePreferences::default()
+        });
+        engine
+    }
+
+    #[test]
+    fn pending_romaji_preserves_the_display_until_the_syllable_resolves() {
+        for (partial, shown, rest, completed) in [
+            ("kyouhan", "今日はn", "aniwo", "今日は何を"),
+            (
+                "kyoujuunidaihyoushan",
+                "今日中に代表者n",
+                "o",
+                "今日中に代表者の",
+            ),
+            (
+                "ashitamadenitanntoushan",
+                "明日までに担当者n",
+                "o",
+                "明日までに担当者の",
+            ),
+            ("ashitanokaigin", "明日の会議n", "i", "明日の会議に"),
+            ("nihongony", "日本語ny", "uuryoku", "日本語入力"),
+            ("sukoshimatt", "少しまっt", "e", "少し待って"),
+            ("benkyo", "べんきょ", "u", "勉強"),
+            ("benkyoushiteima", "勉強していま", "su", "勉強しています"),
+            (
+                "osakinishitsureishima",
+                "お先に失礼しま",
+                "su",
+                "お先に失礼します",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, partial);
+            assert_eq!(engine.snapshot().preedit, shown, "{partial}");
+            type_text(&mut engine, rest);
+            assert_eq!(engine.snapshot().preedit, completed, "{partial}{rest}");
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(completed.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn live_does_not_promote_a_provisional_nasal_in_any_romaji_syllable() {
+        let mut engine = live_test_engine();
+        for (kana, spelling) in slime_romaji::kana_spellings() {
+            let expected = format!("{kana}ん");
+            if kana == "ん"
+                || !kana.chars().all(super::is_hiragana)
+                || !spelling.bytes().all(|c| c.is_ascii_lowercase())
+            {
+                continue;
+            }
+            type_text(&mut engine, spelling);
+            engine.handle(InputEvent::Character('n'));
+            assert_eq!(engine.snapshot().preedit, expected, "{spelling}n");
+            assert!(engine.live_candidate_ranking_snapshot().is_none());
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn short_nasal_input_remains_editable_without_losing_completed_words() {
+        for delayed in [false, true] {
+            for (keys, shown, rest, target) in [
+                ("kan", "かん", "a", "かな"),
+                ("shu", "しゅ", "nkan", "瞬間"),
+                ("kan", "かん", "ri", "管理"),
+                ("kanj", "かんj", "i", "感じ"),
+                ("kanr", "かんr", "i", "管理"),
+                ("kann", "かん", "kei", "関係"),
+                ("kannke", "かんけ", "i", "関係"),
+                ("kannse", "かんせ", "i", "完成"),
+                ("kin", "きん", "ngaku", "金額"),
+                ("shun", "しゅん", "kan", "瞬間"),
+                ("hon", "ほん", "wo", "本を"),
+                ("kyounokan", "今日のかん", "ji", "今日の感じ"),
+                ("nihon", "日本", "go", "日本語"),
+                ("henkan", "変換", "seido", "変換精度"),
+            ] {
+                let mut engine = live_test_engine();
+                engine.set_delayed_live_ranking_available(delayed);
+                type_text(&mut engine, keys);
+                assert_eq!(
+                    engine.snapshot().preedit,
+                    shown,
+                    "{keys}, delayed={delayed}"
+                );
+                type_text(&mut engine, rest);
+                assert_eq!(
+                    engine.snapshot().preedit,
+                    target,
+                    "{keys}{rest}, delayed={delayed}"
+                );
+            }
+        }
+
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "kan");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "か");
+        type_text(&mut engine, "n");
+        engine.handle(InputEvent::Space);
+        assert!(engine.snapshot().candidates.iter().any(|word| word == "感"));
+    }
+
+    #[test]
+    fn a_resolved_nasal_preserves_subsequent_particle_boundaries() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "nennnotamekonngetsunou");
+        assert!(engine.snapshot().preedit.ends_with("今月のう"));
+    }
+
+    #[test]
+    fn pending_n_can_be_edited_or_resolved_as_a_real_nasal() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "nihongony");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "日本語n");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "日本語");
+        type_text(&mut engine, "nohenkan");
+        assert_eq!(engine.snapshot().preedit, "日本語の変換");
+        engine.handle(InputEvent::Escape);
+        assert_eq!(engine.snapshot().preedit, "にほんごのへんかn");
+    }
+
+    #[test]
+    fn live_conversion_waits_for_the_complete_word_after_a_verb() {
+        for (stem, first, second, third, last, rest) in [
+            ("たしかめる", "ひ", "つ", "よ", "う", "がある"),
+            ("tashikameru", "hi", "tsu", "yo", "u", "gaaru"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, stem);
+            for (keys, expected) in [
+                (first, "確かめるひ"),
+                (second, "確かめるひつ"),
+                (third, "確かめるひつよ"),
+                (last, "確かめる必要"),
+                (rest, "確かめる必要がある"),
+            ] {
+                type_text(&mut engine, keys);
+                assert_eq!(engine.snapshot().preedit, expected, "{stem} {keys}");
+            }
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit("確かめる必要がある".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn live_fragment_checks_are_local_to_the_incomplete_tail() {
+        for (keys, forbidden, expected) in [
+            ("かくにんするひつようがある", "日強", "確認する必要がある"),
+            ("なおすひつようがある", "日強", "直す必要がある"),
+            ("そのひつようがある", "日強", "その必要がある"),
+            (
+                "もういちどたしかめるひつようがある",
+                "日強",
+                "もう一度確かめる必要がある",
+            ),
+            ("しらべるけいけん", "径家", "調べる経験"),
+        ] {
+            let mut engine = live_test_engine();
+            for c in keys.chars() {
+                engine.handle(InputEvent::Character(c));
+                let shown = engine.snapshot().preedit;
+                assert!(!shown.contains(forbidden), "{keys}: {shown}");
+            }
+            assert_eq!(engine.snapshot().preedit, expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_words_keep_the_confirmed_stem_and_finish_on_the_next_kana() {
+        for (keys, preview, next, expected) in [
+            ("こうにゅ", "こうにゅ", "う", "購入"),
+            ("とくちょ", "とくちょ", "う", "特徴"),
+            ("だいひょ", "だいひょ", "う", "代表"),
+            ("きょうのひょうじゅ", "今日のひょうじゅ", "ん", "今日の標準"),
+            ("しごとちゅ", "仕事ちゅ", "う", "仕事中"),
+            ("きほんじょうほ", "基本じょうほ", "う", "基本情報"),
+            (
+                "きょうじゅうにこうにゅうりれ",
+                "今日中に購入りれ",
+                "き",
+                "今日中に購入履歴",
+            ),
+            (
+                "あしたまでにひつよ",
+                "明日までにひつよ",
+                "う",
+                "明日までに必要",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().preedit, preview, "{keys}");
+            type_text(&mut engine, next);
+            assert_eq!(engine.snapshot().preedit, expected, "{keys}{next}");
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn live_and_space_resolve_headings_and_contextual_homophones() {
+        for (input, expected) in [
+            ("daiisshou", "第1章"),
+            ("だいななしょう", "第7章"),
+            ("だいじゅういっしょう", "第11章"),
+            ("だいいっしょうをよむ", "第1章を読む"),
+            ("いっしょう", "一生"),
+            ("ほら、ほかんのせいど", "ほら、補完の精度"),
+            ("へんかんやほかんのせいども", "変換や補完の精度も"),
+            ("じどうほかんのせいど", "自動補完の精度"),
+            ("くるまのほかんばしょ", "車の保管場所"),
+            ("しゃかいせいど", "社会制度"),
+            ("かいしゃにつとめる", "会社に勤める"),
+            ("かいぜんにつとめる", "改善に努める"),
+            ("かいちょうをつとめた", "会長を務めた"),
+            ("あしたのあさいちで", "明日の朝一で"),
+            ("それについては", "それについては"),
+            ("こんなはずじゃなかった", "こんなはずじゃなかった"),
+            ("おはようございます", "おはようございます"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "LIVE {input}");
+            engine.handle(InputEvent::Space);
+            assert_eq!(engine.snapshot().preedit, expected, "Space {input}");
+            if input == "daiisshou" {
+                assert!(engine.snapshot().candidates.iter().any(|s| s == "第一章"));
+            }
+        }
+    }
+
+    #[test]
+    fn disputed_particle_boundaries_cannot_bypass_the_incomplete_tail_guard() {
+        for keys in [
+            "あとでこうにゅうりれきをたしかめるひつようがある",
+            "atodekounyuurirekiwotashikameruhitsuyougaaru",
+        ] {
+            let mut engine = live_test_engine();
+            for key in keys.chars() {
+                engine.handle(InputEvent::Character(key));
+                let shown = engine.snapshot().preedit;
+                assert!(!shown.contains("確かめる日"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_counters_keep_the_displayed_ordinal_until_the_word_finishes() {
+        for (partial, display, rest, target) in [
+            ("だいいっしょ", "第いっしょ", "う", "第1章"),
+            ("だいにし", "第2し", "ょう", "第2章"),
+            ("だいさんしょ", "第3しょ", "う", "第3章"),
+            ("だいななしょ", "第7しょ", "う", "第7章"),
+            ("だいいちじょ", "第1じょ", "う", "第1条"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, partial);
+            assert_eq!(engine.snapshot().preedit, display);
+            type_text(&mut engine, rest);
+            assert_eq!(engine.snapshot().preedit, target);
+        }
+    }
+
+    #[test]
+    fn dictionary_completion_learns_only_the_full_reading_on_explicit_acceptance() {
+        for (keys, full, target) in [
+            ("daiissh", "だいいっしょう", "第1章"),
+            ("hokannnose", "ほかんのせいど", "補完の精度"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                history_learning: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().phase, Phase::Composing);
+            assert_eq!(engine.snapshot().candidates[0], target);
+            let prefix = engine.reading.clone();
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(target.to_owned()))
+            );
+            assert_eq!(engine.user_data.exact_history_surfaces(full), [target]);
+            assert_eq!(
+                engine.user_data.exact_history_surfaces(&prefix),
+                [] as [&str; 0]
+            );
+        }
+    }
+
+    #[test]
+    fn dictionary_completion_continues_after_punctuation_and_particle_boundaries() {
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            history_learning: true,
+            ..EnginePreferences::default()
+        });
+        type_text(&mut engine, "hora,hokannnose");
+        let expected = "ほら、補完の精度";
+        assert_eq!(engine.snapshot().candidates.first().unwrap(), expected);
+        assert!(
+            engine
+                .handle(InputEvent::AcceptCandidate)
+                .contains(&SlimeAction::Commit(expected.into()))
+        );
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("ほかんのせいど"),
+            ["補完の精度"]
+        );
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("ほら、ほかんのせ"),
+            [] as [&str; 0]
+        );
+        type_text(&mut engine, "kyounotennkiyo");
+        assert_eq!(
+            engine.snapshot().candidates.first().unwrap(),
+            "今日の天気予報"
+        );
+        engine.handle(InputEvent::Enter);
+        type_text(&mut engine, "watashinojuusho");
+        assert!(
+            !engine
+                .snapshot()
+                .candidates
+                .iter()
+                .any(|s| s.contains("重症"))
+        );
+    }
+
+    #[test]
+    fn dictionary_completion_respects_pending_keys_history_and_private_mode() {
+        let prefs = EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        };
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        type_text(&mut engine, "hokannnose");
+        let shown = engine.snapshot().preedit;
+        assert_ne!(shown, "補完の精度");
+        assert!(
+            engine
+                .handle(InputEvent::Enter)
+                .contains(&SlimeAction::Commit(shown))
+        );
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        type_text(&mut engine, "hokannnosez");
+        assert_eq!(engine.snapshot().candidates, [] as [String; 0]);
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        for _ in 0..5 {
+            engine.user_data.record("ほかんのせきにん", "保管の責任");
+        }
+        type_text(&mut engine, "hokannnose");
+        assert_eq!(engine.snapshot().candidates, ["保管の責任"]);
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            private_mode: true,
+            ..prefs
+        });
+        type_text(&mut engine, "hokannnose");
+        assert_eq!(engine.snapshot().candidates, [] as [String; 0]);
+    }
+
+    #[test]
+    fn live_word_completion_keeps_real_compounds_names_and_loanwords() {
+        for (input, expected) in [
+            ("とうきょうだいがく", "東京大学"),
+            ("ぜっこうちょう", "絶好調"),
+            ("けっしょうせん", "決勝戦"),
+            ("pasokon", "パソコン"),
+            (
+                "したがって、ぱりてぃたいしょうせいとは",
+                "したがって、パリティ対称性とは",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn incomplete_tail_is_reversible_and_never_blocks_explicit_conversion() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "たしかめるひつよう");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "確かめる必");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "確かめる");
+        type_text(&mut engine, "ひがきまった");
+        assert_eq!(engine.snapshot().preedit, "確かめる日が決まった");
+
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "たしかめるひ");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "確かめる日");
+        for (keys, expected) in [
+            ("つよいひざし", "強い日差し"),
+            ("まいにちつよくなる", "毎日強くなる"),
+            ("みるひと", "見る人"),
+            ("そのひつよいかぜ", "その日強い風"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().preedit, expected, "{keys}");
+        }
+    }
+
+    #[test]
+    fn live_conversion_preserves_context_for_predicates_and_polite_phrases() {
+        for (input, expected) in [
+            ("kaishaniikimasu", "会社に行きます"),
+            ("とうきょうにいきたい", "東京に行きたい"),
+            ("ぷろぐらむをかく", "プログラムを書く"),
+            ("yoroshikuonegaishimasu", "よろしくお願いします"),
+            ("いろんなことをかんがえる", "いろんなことを考える"),
+            ("らいぶへんかんがつかいづらい", "ライブ変換が使いづらい"),
+            ("かいぎのしりょうをつくります", "会議の資料を作ります"),
+            ("しりょうをつくりました", "資料を作りました"),
+            ("きょうはごはんをたべる", "今日はご飯を食べる"),
+            (
+                "ひきつづきよろしくおねがいします",
+                "引き続きよろしくお願いします",
+            ),
+            (
+                "ごれんらくありがとうございます",
+                "ご連絡ありがとうございます",
+            ),
+            ("おへんじありがとうございます", "お返事ありがとうございます"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn calendar_months_survive_particles_without_licensing_partial_dates() {
+        for (index, month) in [
+            "いち",
+            "に",
+            "さん",
+            "し",
+            "ご",
+            "ろく",
+            "しち",
+            "はち",
+            "く",
+            "じゅう",
+            "じゅういち",
+            "じゅうに",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, &format!("{month}がつ"));
+            let prefix = format!("{}月", index + 1);
+            type_text(&mut engine, "のよて");
+            assert_eq!(engine.snapshot().preedit, format!("{prefix}のよて"));
+            type_text(&mut engine, "い");
+            assert_eq!(engine.snapshot().preedit, format!("{prefix}の予定"));
+        }
+        let mut engine = live_test_engine();
+        for c in "いしがつよい".chars() {
+            engine.handle(InputEvent::Character(c));
+            assert!(!engine.snapshot().preedit.contains('月'));
+        }
+    }
+
+    #[test]
+    fn live_continuity_keeps_only_the_supported_stem_until_the_tail_resolves() {
+        for (start, stem, tail, completed) in [
+            ("ごがつの", "5月の", "れんきゅう", "5月の連休"),
+            ("gogatsuno", "5月の", "renkyuu", "5月の連休"),
+            ("しちがつ", "7月", "からはじまる", "7月から始まる"),
+            ("じゅうにがつ", "12月", "まで", "12月まで"),
+            ("sangatsu", "3月", "made", "3月まで"),
+            ("へんかん", "変換", "せいど", "変換精度"),
+            (
+                "にほんごのにゅうりょく",
+                "日本語の入力",
+                "ほうほう",
+                "日本語の入力方法",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, start);
+            for c in tail.chars() {
+                engine.handle(InputEvent::Character(c));
+                let shown = engine.snapshot().preedit;
+                assert!(shown.starts_with(stem), "{start} {shown}");
+                assert!(!shown.ends_with('ホ'));
+            }
+            assert_eq!(engine.snapshot().preedit, completed);
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(completed.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn pending_particle_inside_a_compound_does_not_reappear_in_an_ambiguous_tail() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "くまもとがくえんだいがくふぞく");
+        for c in "けいあいようちえん".chars() {
+            engine.handle(InputEvent::Character(c));
+            assert!(engine.snapshot().preedit.starts_with("熊本学園大学付属"));
+        }
+        assert_eq!(engine.snapshot().preedit, "熊本学園大学付属敬愛幼稚園");
+    }
+
+    #[test]
+    fn accuracy_compounds_do_not_change_the_standalone_system_reading() {
+        for (reading, expected) in [
+            ("かいせきせいど", "解析精度"),
+            ("けんさくせいど", "検索精度"),
+            ("けんしゅつせいど", "検出精度"),
+            ("しゅつりょくせいど", "出力精度"),
+            ("にゅうりょくせいど", "入力精度"),
+            ("はんていせいど", "判定精度"),
+            ("ぶんるいせいど", "分類精度"),
+            ("へんかんせいど", "変換精度"),
+            ("ほんやくせいど", "翻訳精度"),
+            ("にほんごのへんかんせいど", "日本語の変換精度"),
+            ("せいど", "制度"),
+            ("ねんきんせいど", "年金制度"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, reading);
+            assert_eq!(engine.snapshot().preedit, expected, "{reading}");
+            engine.handle(InputEvent::Space);
+            assert_eq!(engine.snapshot().preedit, expected, "{reading} + Space");
+        }
+        let mut engine = SlimeEngine::bundled();
+        type_text(&mut engine, "ほけんせいど");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "保険制度");
+    }
+
     #[test]
     fn live_conversion_preserves_a_surface_only_during_pending_romaji() {
         let mut engine = SlimeEngine::bundled();
@@ -10435,11 +11561,11 @@ mod tests {
         ));
         assert_eq!(
             engine.live_conversion_decision("らいぶへんかんで", None, None),
-            LiveConversionDecision::Ambiguous("ライブ変換で".to_owned())
+            LiveConversionDecision::Ambiguous("ライブ変換で".to_owned(), None)
         );
         assert_eq!(
             engine.live_conversion_decision("らいぶへんかんの", None, None),
-            LiveConversionDecision::Ambiguous("ライブ変換の".to_owned())
+            LiveConversionDecision::Ambiguous("ライブ変換の".to_owned(), None)
         );
 
         type_text(&mut engine, "raibuhenkan");
@@ -10654,7 +11780,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the lattice to rank 変換精度 above 変換制度 without a per-word entry"]
     fn live_conversion_keeps_a_strong_right_word_separate_from_the_pending_bunsetsu() {
         let mut engine = SlimeEngine::bundled();
         engine.set_preferences(EnginePreferences {
@@ -10783,6 +11908,38 @@ mod tests {
             engine.snapshot().preedit,
             "これ以降の続編を書くことを何度か依頼されるも、「ゴジラを殺すのがかわいそうだから"
         );
+    }
+
+    #[test]
+    fn live_conversion_keeps_toki_open_across_a_particle_looking_edge() {
+        for input in ["ははがいたときには", "hahagaitatokiniha"] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, "母がいたときには", "{input}");
+            let actions = engine.handle(InputEvent::Enter);
+            assert!(actions.contains(&SlimeAction::Commit("母がいたときには".to_owned())));
+        }
+    }
+
+    #[test]
+    fn live_conversion_preserves_to_before_words_starting_with_ki() {
+        for (input, expected) in [
+            ("ともだちときょうとへ", "友達と京都へ"),
+            ("かぞくときゃんぷ", "家族とキャンプ"),
+            ("ともだちときょうりょくする", "友達と協力する"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "{input}");
+        }
     }
 
     #[test]
@@ -11891,6 +13048,166 @@ mod tests {
         };
 
         assert!(super::eligible_live_pending_prefix(&preview).is_none());
+    }
+
+    #[test]
+    fn mixed_stems_can_still_end_at_a_particle_before_punctuation() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "tashikani,");
+        assert_eq!(engine.snapshot().preedit, "確かに、");
+        for key in "nihonngo".chars() {
+            engine.handle(InputEvent::Character(key));
+            assert!(engine.snapshot().preedit.starts_with("確かに、"));
+        }
+        assert_eq!(engine.snapshot().preedit, "確かに、日本語");
+    }
+
+    #[test]
+    fn close_spellings_on_the_left_do_not_override_fragment_protection() {
+        for keys in [
+            "あとでぱそこんのせっていをたしかめるひつよう",
+            "atodefairunohozonnsakiwotashikameruhitsuyou",
+            "atodepurojekutonomokuhyouwotashikameruhitsuyou",
+        ] {
+            let mut engine = live_test_engine();
+            for c in keys.chars() {
+                engine.handle(InputEvent::Character(c));
+                let text = engine.snapshot().preedit;
+                assert!(
+                    !text.contains("確かめる日") && !text.contains("日強"),
+                    "{text}"
+                );
+            }
+            assert!(
+                engine.snapshot().preedit.ends_with("確かめる必要"),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_compounds_leave_the_previous_phrase_intact() {
+        for (prefix, rest, expected) in [
+            ("ねんのため", "けいやく", "念のため契約"),
+            ("ねんのため", "たんとうしゃ", "念のため担当者"),
+            ("ねんのため", "さんかにんずう", "念のため参加人数"),
+            ("あとで", "ぱそこん", "後でパソコン"),
+            ("あとで", "ふぁいる", "後でファイル"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, prefix);
+            let lead = engine.snapshot().preedit;
+            for c in rest.chars() {
+                engine.handle(InputEvent::Character(c));
+                let shown = engine.snapshot().preedit;
+                assert!(shown.starts_with(&lead), "{prefix}{rest}: {shown}");
+                assert!(
+                    !shown.ends_with("系や") && !shown.ends_with("参加人"),
+                    "{shown}"
+                );
+            }
+            assert_eq!(engine.snapshot().preedit, expected);
+        }
+        let mut engine = live_test_engine();
+        for c in "seidonokoujou".chars() {
+            engine.handle(InputEvent::Character(c));
+            let text = engine.snapshot().preedit;
+            assert!(!text.contains("控除") && !text.contains("工事"), "{text}");
+        }
+        assert_eq!(engine.snapshot().preedit, "精度の向上");
+    }
+
+    #[test]
+    fn live_delete_removes_one_visible_character_without_reranking() {
+        for (keys, expected) in [
+            ("koujou", "向上"),
+            ("tatoebakoujou", "例えば向上"),
+            ("seidonokoujou", "精度の向上"),
+            ("あんどろいど", "Android"),
+            ("henkan", "変換"),
+            ("nihonngo", "日本語"),
+            ("pasokon", "パソコン"),
+            ("kan", "かん"),
+            ("kann", "かん"),
+        ] {
+            let mut engine = live_test_engine();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                dictionary_packs: TECHNOLOGY_DICTIONARY,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let mut text = expected.to_owned();
+            assert_eq!(engine.snapshot().preedit, text, "{keys}");
+            while text.pop().is_some() {
+                let actions = engine.handle(InputEvent::Backspace);
+                assert_eq!(engine.snapshot().preedit, text, "{keys}");
+                assert!(engine.live_candidate_ranking_snapshot().is_none());
+                assert!(!actions.iter().any(|a| matches!(a, SlimeAction::Commit(_))));
+            }
+            type_text(&mut engine, "nihonngo");
+            assert_eq!(engine.snapshot().preedit, "日本語");
+        }
+    }
+
+    #[test]
+    fn deleting_pending_consonants_keeps_the_preview_and_composer_intact() {
+        for (prefix, continuation, completed) in [
+            ("tashikameruhit", "tsuyou", "確かめる必要"),
+            ("pasokonnnosett", "tei", "パソコンの設定"),
+            ("sakk", "ki", "さっき"),
+            ("ky", "a", "か"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, prefix);
+            let mut text = engine.snapshot().preedit;
+            text.pop();
+            engine.handle(InputEvent::Backspace);
+            assert_eq!(engine.snapshot().preedit, text, "{prefix}");
+            assert!(engine.live_candidate_ranking_snapshot().is_none());
+            type_text(&mut engine, continuation);
+            assert_eq!(engine.snapshot().preedit, completed, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn surface_edit_preserves_graphemes_and_new_conversion_boundaries() {
+        let mut engine = live_test_engine();
+        engine.edit.prefix = "向か\u{3099}👨‍👩‍👧".into();
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "向か\u{3099}");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "向");
+        engine.handle(InputEvent::Escape);
+        assert_eq!(engine.snapshot().preedit, "");
+        type_text(&mut engine, "seidonokoujou");
+        engine.handle(InputEvent::Backspace);
+        engine.handle(InputEvent::Backspace);
+        type_text(&mut engine, "kaizen");
+        assert_eq!(engine.snapshot().preedit, "精度の改善");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "精度の改善");
+        assert!(
+            engine
+                .handle(InputEvent::Enter)
+                .contains(&SlimeAction::Commit("精度の改善".into()))
+        );
+        assert_eq!(engine.snapshot().preedit, "");
+    }
+
+    #[test]
+    fn delete_inside_a_converted_compound_keeps_the_visible_prefix() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "koujou");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "向上");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "向");
+        assert!(
+            engine
+                .handle(InputEvent::Enter)
+                .contains(&SlimeAction::Commit("向".into()))
+        );
     }
 
     #[test]

@@ -177,6 +177,15 @@ pub fn kana_spellings() -> impl Iterator<Item = (&'static str, &'static str)> {
         .map(|(romaji, kana)| (*kana, *romaji))
 }
 
+/// Restrict prediction to kana reachable from an unfinished romaji
+/// syllable. Use the same sorted range as the composer, excluding arrows.
+pub fn kana_continuations(pending: &str) -> impl Iterator<Item = &'static str> + Clone {
+    matching_entries(pending)
+        .iter()
+        .map(|(_, kana)| *kana)
+        .filter(|kana| !matches!(*kana, "←" | "↓" | "↑" | "→"))
+}
+
 const fn is_vowel(byte: u8) -> bool {
     matches!(byte, b'a' | b'i' | b'u' | b'e' | b'o')
 }
@@ -505,6 +514,23 @@ mod tests {
         }
         output.push_str(&composer.flush());
         output
+    }
+
+    #[test]
+    fn continuations_match_every_romaji_table_prefix() {
+        for (keys, _) in ROMAJI_TABLE {
+            for end in 1..=keys.len() {
+                let pending = &keys[..end];
+                let mut expected: Vec<_> = super::kana_spellings()
+                    .filter(|(_, spelled)| spelled.starts_with(pending))
+                    .map(|(kana, _)| kana)
+                    .collect();
+                let mut actual: Vec<_> = super::kana_continuations(pending).collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(expected, actual, "{pending}");
+            }
+        }
     }
 
     #[test]

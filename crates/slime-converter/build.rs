@@ -2,6 +2,7 @@
 //!
 //! - `mozc-readings.fst`: FST mapping each reading to its byte offset in the
 //!   entries blob (readings are unique keys, byte-sorted).
+//! - `mozc-prefixes.fst`: likely incomplete compound and loanword readings.
 //! - `mozc-entries.bin`: 16-byte header (magic, entry count, max reading
 //!   bytes), then per-reading blocks: varint entry count followed by entries
 //!   of (varint surface offset, varint surface length, u16 left ID, u16 right
@@ -13,8 +14,12 @@
 //! Parsing 44 MB of TSV at every process start took ~390 ms and duplicated
 //! every string on the heap; the compiled form loads by pointer cast.
 
-use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+#[path = "src/completion.rs"]
+mod completion;
+#[path = "build/ordinals.rs"]
+mod ordinals;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -29,10 +34,63 @@ struct Entry {
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("manifest dir");
     let out_dir = env::var("OUT_DIR").expect("out dir");
-    let tsv_path = Path::new(&manifest_dir).join("data/mozc-basic.tsv");
-    println!("cargo::rerun-if-changed={}", tsv_path.display());
-
-    let by_reading = read_entries_by_reading(&tsv_path);
+    let mut by_reading = BTreeMap::new();
+    for source in ["mozc-basic.tsv", "slime-compounds.tsv"] {
+        let path = Path::new(&manifest_dir).join("data").join(source);
+        println!("cargo::rerun-if-changed={}", path.display());
+        read_entries_by_reading(&path, &mut by_reading);
+    }
+    println!("cargo::rerun-if-changed=build/ordinals.rs");
+    ordinals::add(&mut by_reading);
+    println!("cargo::rerun-if-changed=src/completion.rs");
+    let mut prefixes = BTreeSet::new();
+    let mut suggestion_prefixes = BTreeSet::new();
+    for (reading, entries) in &by_reading {
+        for entry in entries {
+            if completion::eligible(
+                entry.left_id,
+                &entry.surface,
+                i32::from(entry.word_cost),
+                false,
+            ) {
+                suggestion_prefixes.extend(
+                    reading
+                        .char_indices()
+                        .rev()
+                        .take(3)
+                        .filter(|(end, _)| {
+                            *end > 3 * 'あ'.len_utf8()
+                                || (*end == 3 * 'あ'.len_utf8()
+                                    && completion::eligible(
+                                        entry.left_id,
+                                        &entry.surface,
+                                        i32::from(entry.word_cost),
+                                        true,
+                                    ))
+                        })
+                        .map(|(end, _)| &reading[..end]),
+                );
+            }
+            prefixes.extend(completion::word_prefixes(
+                reading,
+                &entry.surface,
+                i32::from(entry.word_cost),
+            ));
+        }
+    }
+    let suggestions =
+        fst::Set::from_iter(suggestion_prefixes).expect("build suggestion prefix index");
+    fs::write(
+        Path::new(&out_dir).join("mozc-completions.fst"),
+        suggestions.as_fst().as_bytes(),
+    )
+    .expect("write suggestion prefix index");
+    let set = fst::Set::from_iter(prefixes).expect("build word prefix index");
+    fs::write(
+        Path::new(&out_dir).join("mozc-prefixes.fst"),
+        set.as_fst().as_bytes(),
+    )
+    .expect("write word prefix index");
     write_reverse_dictionary(&by_reading, Path::new(&out_dir));
     write_compact_dictionary(by_reading, Path::new(&out_dir));
 }
@@ -229,9 +287,8 @@ fn is_context_phrase_entry(
             && is_bounded_particle_verb_phrase(&entry.surface))
 }
 
-fn read_entries_by_reading(tsv_path: &Path) -> BTreeMap<String, Vec<Entry>> {
+fn read_entries_by_reading(tsv_path: &Path, by_reading: &mut BTreeMap<String, Vec<Entry>>) {
     let tsv = fs::read_to_string(tsv_path).expect("read bundled dictionary TSV");
-    let mut by_reading: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     for line in tsv.lines() {
         let mut columns = line.split('\t');
         let reading = columns.next().expect("reading column");
@@ -262,8 +319,6 @@ fn read_entries_by_reading(tsv_path: &Path) -> BTreeMap<String, Vec<Entry>> {
                 word_cost,
             });
     }
-
-    by_reading
 }
 
 fn write_compact_dictionary(by_reading: BTreeMap<String, Vec<Entry>>, out: &Path) {

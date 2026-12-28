@@ -1,0 +1,78 @@
+"""Check short colloquial conversions and compare each marked-text update on macOS."""
+import argparse
+import csv
+from pathlib import Path
+
+from compare import OUTPUT, Slime
+from sentences import cases, romaji
+
+
+def check_phrases(engine):
+    count = 0
+    for keys in ("monnga", "monga", "もんが"):
+        live, space = engine.replay(keys)
+        menu = engine.replay(keys, space_candidates=True)
+        if live != "もんが" or space != "門が" or "者が" in menu:
+            raise AssertionError((keys, live, space, menu))
+        count += 1
+    phrases = [(head + tail, head + tail)
+               for head in ("こんな", "そんな", "どんな", "あんな", "こういう", "そういう", "どういう")
+               for tail in ("もん", "もんだ", "もんが", "もんは")]
+    phrases += [(s, s) for s in ("そうじゃん", "だよね", "してる", "してたよ", "どうすんの", "こうするの")]
+    phrases += [("しつもんが", "質問が"), ("せんもんが", "専門が"), ("もんだいが", "問題が")]
+    for reading, expected in phrases:
+        live, space = engine.replay(romaji(reading))
+        if space != expected or "者が" in live:
+            raise AssertionError((reading, live, space, expected))
+        count += 1
+    print(count, "short conversions passed")
+
+
+def trace(engine, keys):
+    handle = engine.create()
+    try:
+        engine.read(engine.options(handle, True, True, False, 7))
+        updates = []
+        for key in keys:
+            actions = engine.read(engine.process(handle, 0, ord(key)))
+            if any(a["type"] == "commit" for a in actions):
+                raise AssertionError(f"Unexpected commit for {keys}")
+            updates.append(next(a["text"] for a in actions if a["type"] == "update_preedit"))
+        return updates
+    finally:
+        engine.destroy(handle)
+
+
+def compare_updates(previous, current, inputs, report):
+    report.parent.mkdir(parents=True, exist_ok=True)
+    total = changed = 0
+    with report.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output, delimiter="\t")
+        writer.writerow(["keys", "position", "previous", "current"])
+        for keys, _, _ in inputs:
+            old = trace(previous, keys)
+            new = trace(current, keys)
+            total += len(keys)
+            for i, (before, after) in enumerate(zip(old, new, strict=True), start=1):
+                if before != after:
+                    writer.writerow([keys, i, before, after])
+                    changed += 1
+    print(len(inputs), "sentences,", total, "keystrokes,", changed, "changed displays")
+    if changed:
+        raise SystemExit(f"Review marked-text changes in {report}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", type=Path, default=Path.home() / "Library/Input Methods/Slime.app")
+    parser.add_argument("--baseline-bundle", type=Path, help="Also compare every keystroke on the general suite")
+    parser.add_argument("--report", type=Path, default=OUTPUT / "changed-preedits.tsv")
+    args = parser.parse_args()
+    current = Slime.installed(args.bundle)
+    check_phrases(current)
+    if args.baseline_bundle:
+        compare_updates(Slime.installed(args.baseline_bundle), current, cases("general"), args.report)
+
+
+if __name__ == "__main__":
+    main()

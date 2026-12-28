@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from compare import OUTPUT, ROOT, Slime
+from compare import OUTPUT, ROOT, add_engine_options, load_engine
 from sentences import GSD, GSD_SHA, VALIDATION, romaji, token_reading
 
 
@@ -67,8 +67,8 @@ def cases(suite):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
-    parser.add_argument("--baseline", type=Path, required=True)
+    add_engine_options(parser)
+    add_engine_options(parser, baseline=True, required=True)
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
     parser.add_argument("--suite", default="nouns", choices=(
         "nouns", "validation", "context", "context-validation", "pud", "context-pud",
@@ -81,8 +81,8 @@ def main():
     if not pairs:
         raise ValueError("No completion test cases")
     results = {}
-    for name, library in (("baseline", args.baseline), ("current", args.library)):
-        engine = Slime(library)
+    for name in ("baseline", "current"):
+        engine = load_engine(args, baseline=name == "baseline")
         results[name] = {p: engine.replay(romaji(p) if args.romaji else p, candidates=True)[:3]
                          for p in prefixes}
     args.output.parent.mkdir(parents=True, exist_ok=True)

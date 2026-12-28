@@ -40,7 +40,7 @@ class Slime:
             return method
 
         p, u, b = c.c_void_p, c.c_uint32, c.c_bool
-        self.create = bind("create", p)
+        self._create = bind("create", p)
         self.destroy = bind("destroy", None, p)
         self.free = bind("buffer_destroy", None, Buffer)
         self.options = bind("set_options_v3", Buffer, p, b, b, b, u)
@@ -60,20 +60,30 @@ class Slime:
         finally:
             self.free(buf)
 
-    def replay(self, keys, tab=False, candidates=False, *, space_candidates=False):
-        handle = self.create()
+    def create(self):
+        """Initialize the requested profile for every replay, including Delete and key timing."""
+        handle = self._create()
         if not handle:
             raise RuntimeError("Could not initialize Slime")
+        if not self.model:
+            return handle
         try:
-            if self.model:
-                path = str(self.model.resolve()).encode()
-                if self.enable_model(handle, path, len(path), 1) != 0:
-                    raise RuntimeError("High-accuracy model unavailable")
-                start = time.monotonic()
-                while self.model_status() == 10 and time.monotonic() - start < 180:
-                    time.sleep(0.05)
-                if self.model_status() != 0:
-                    raise RuntimeError("High-accuracy model failed to load")
+            path = str(self.model.resolve()).encode()
+            if self.enable_model(handle, path, len(path), 1) != 0:
+                raise RuntimeError("High-accuracy model unavailable")
+            start = time.monotonic()
+            while self.model_status() == 10 and time.monotonic() - start < 180:
+                time.sleep(0.05)
+            if self.model_status() != 0:
+                raise RuntimeError("High-accuracy model failed to load")
+            return handle
+        except BaseException:
+            self.destroy(handle)
+            raise
+
+    def replay(self, keys, tab=False, candidates=False, *, space_candidates=False):
+        handle = self.create()
+        try:
             self.read(self.options(handle, True, True, False, 7))
             for key in keys:
                 actions = self.read(self.process(handle, 0, ord(key)))
@@ -92,6 +102,22 @@ class Slime:
             return live, next((a["text"] for a in after if a["type"] == kind), "")
         finally:
             self.destroy(handle)
+
+
+def add_engine_options(parser, *, baseline=False, required=False):
+    source = parser.add_mutually_exclusive_group(required=required)
+    if baseline:
+        source.add_argument("--baseline-bundle", type=Path)
+        source.add_argument("--baseline", type=Path)
+    else:
+        source.add_argument("--bundle", type=Path)
+        source.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
+
+
+def load_engine(args, *, baseline=False):
+    bundle, library = ((args.baseline_bundle, args.baseline) if baseline
+                       else (args.bundle, args.library))
+    return Slime.installed(bundle) if bundle else Slime(library)
 
 
 def capture(inputs, dest, *, predictions=False):
@@ -195,7 +221,7 @@ def headings_test(engine, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
+    add_engine_options(parser)
     parser.add_argument("--suite", choices=("diagnostic", "daily", "completion", "headings"), default="diagnostic")
     parser.add_argument("--apple", type=Path)
     parser.add_argument("--report", type=Path)
@@ -204,9 +230,9 @@ def main():
     args.apple = args.apple or OUTPUT / f"apple-{args.suite}.json"
     args.report = args.report or OUTPUT / f"{args.suite}.tsv"
     if args.suite == "headings":
-        return headings_test(Slime(args.library), args.report)
+        return headings_test(load_engine(args), args.report)
     if args.suite == "completion":
-        return completion_test(Slime(args.library), args.report)
+        return completion_test(load_engine(args), args.report)
     cases = []
     if args.suite == "daily":
         path = ROOT / "crates/slime-tools/testdata/live_daily_romaji.json"
@@ -230,7 +256,7 @@ def main():
     apple = json.loads(args.apple.read_text())
     if [row[:2] for row in apple] != inputs:
         raise RuntimeError("Apple capture and cases differ. Repeat with --capture-apple")
-    engine = Slime(args.library)
+    engine = load_engine(args)
     rows = []
     for (group, keys, prefix, expected), (_, _, live, space, tab) in zip(cases, apple):
         slime_live, slime_space = engine.replay(keys)

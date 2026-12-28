@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 import runpy
 
-from compare import ROOT, Slime
+from compare import ROOT, add_engine_options, load_engine
 
 
 def marked(actions):
@@ -17,8 +17,6 @@ def marked(actions):
 
 def exercise(engine, keys):
     handle = engine.create()
-    if not handle:
-        raise RuntimeError("Could not create Slime")
     try:
         engine.read(engine.options(handle, True, True, False, 7))
         for key in keys:
@@ -40,9 +38,9 @@ def exercise(engine, keys):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
+    add_engine_options(parser)
     args = parser.parse_args()
-    engine = Slime(args.library)
+    engine = load_engine(args)
     corpus = runpy.run_path(str(ROOT / "scripts/evaluate-live-stability.py"))
     keys = ["seidonokoujou", "koujou", "tatoebakoujou", "tashikameruhitsuyou",
             "kan", "kann", "hennkann", "tashikan", "nihongony", "koujouk"]

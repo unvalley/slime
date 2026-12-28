@@ -161,3 +161,26 @@ SLIME_NEURAL_PROFILE=high-accuracy bash scripts/build-macos.sh
 ```
 
 [chiVe](https://github.com/WorksApplications/chiVe) は 1.3 mc90 の圧縮ファイルのハッシュを検証し、同梱辞書にもある語のベクトルを4ビットに量子化する。[wordfreq](https://github.com/rspeer/wordfreq/blob/master/NOTICE.md) の日本語頻度から作った索引データには CC BY-SA 4.0 が適用される。入力時の通信は不要。
+
+## 高精度版の回帰テスト
+
+```sh
+app="$HOME/Library/Input Methods/Slime.app"
+s=scripts/ime-comparison
+python3 "$s/regression.py" --bundle "$app" --baseline-bundle "$PREVIOUS_APP"
+python3 "$s/keystrokes.py" --bundle "$app" --baseline-bundle "$PREVIOUS_APP"
+python3 "$s/deletion.py" --bundle "$app"
+```
+
+`PREVIOUS_APP` には更新前のアプリのコピーを指定する。新旧のアプリでそれぞれ同梱のモデルを有効にする。`regression.py` は「もんが」の2種類のローマ字入力とかな入力、口語、複合語を検査する。旧版を指定すると、一般文2,000件の全打鍵で未確定文字列を比較する。途中で勝手に確定した場合や、旧版と1打鍵でも表示が違う場合は失敗する。意図した改善で表示が変わる場合も `changed-preedits.tsv` を確認する。同じ表示であっても、旧版から存在していた表示の揺れは検出できない。
+
+文中の補完は、残りの読みの長さを変えて旧版と比較できる。下のコマンドは Apple の入力ソースを使わない。各条件で旧版のみ正解した例があれば終了コードが非ゼロになる。
+
+```sh
+for n in 1 2 3; do
+  for suite in context-validation context-pud; do
+    python3 "$s/completion.py" --bundle "$app" --baseline-bundle "$PREVIOUS_APP" \
+      --suite "$suite" --romaji --omit "$n" --output "target/$suite-$n.tsv" || exit 1
+  done
+done
+```

@@ -7,7 +7,7 @@ import re
 import statistics
 import time
 
-from compare import HERE, OUTPUT, ROOT, Slime
+from compare import HERE, OUTPUT, ROOT, add_engine_options, load_engine
 
 CONTEXTS = ("", "kyouno", "watashiha", "ashitano", "honnwo", "karega", "sorede", "koreha", "tesuto,")
 
@@ -25,8 +25,6 @@ def nasal_inputs():
 def replay(engine, cases, path):
     # Reuse one handle to cover a real sequence of transient commits.
     handle = engine.create()
-    if not handle:
-        raise RuntimeError("Could not create engine")
     converted = 0
     try:
         engine.read(engine.options(handle, True, True, False, 7))
@@ -63,8 +61,6 @@ def benchmark(engines, path):
                 for name in list(engines)[::(-1) ** trial]:
                     engine = engines[name]
                     handle = engine.create()
-                    if not handle:
-                        raise RuntimeError("Could not create engine")
                     try:
                         engine.read(engine.options(handle, True, True, False, 7))
                         for offset, key in enumerate(keys):
@@ -84,13 +80,15 @@ def benchmark(engines, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
-    parser.add_argument("--baseline", type=Path)
+    add_engine_options(parser)
+    add_engine_options(parser, baseline=True)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    engines = {"baseline": Slime(args.baseline)} if args.baseline else {}
-    engines["current"] = Slime(args.library)
+    engines = {}
+    if args.baseline or args.baseline_bundle:
+        engines["baseline"] = load_engine(args, baseline=True)
+    engines["current"] = load_engine(args)
     cases = nasal_inputs()
     for name, engine in engines.items():
         hits = replay(engine, cases, args.output / f"nasal-{name}.tsv")

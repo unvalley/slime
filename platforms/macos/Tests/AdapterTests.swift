@@ -704,6 +704,43 @@ enum AdapterTests {
             "Enter should commit the temporal LIVE display unchanged"
         )
 
+        for (input, expected) in [
+            ("kyouhan", "今日はn"),
+            ("aniwo", "今日は何を"),
+        ] {
+            for scalar in input.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "pending n should preserve the topic particle")
+        }
+        let topicCommit = try conservativeLiveEngine.process(.enter)
+        try expect(
+            topicCommit.filter { $0.type == "commit" }.map(\.text) == ["今日は何を"],
+            "Enter should retain the resolved LIVE text"
+        )
+
+        for (input, expected) in [
+            ("kaiginoshiryouwotsukurimasu", "会議の資料を作ります"),
+            ("gogatsunorenkyuu", "5月の連休"),
+            ("nihongononyuuryokuhouhou", "日本語の入力方法"),
+        ] {
+            for scalar in input.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+                try expect(
+                    livePreedit?.contains("語がつ") != true && livePreedit != "日本語のにゅうりょくほ",
+                    "an unfinished suffix should keep the displayed word"
+                )
+            }
+            try expect(livePreedit == expected, "unexpected LIVE result for \(input)")
+            let commits = try conservativeLiveEngine.process(.enter)
+            try expect(
+                commits.filter { $0.type == "commit" }.map(\.text) == [expected],
+                "Enter should commit the displayed phrase for \(input)"
+            )
+        }
+
         for scalar in "tashika".unicodeScalars {
             let actions = try conservativeLiveEngine.process(.character(scalar))
             livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text

@@ -10,6 +10,7 @@ pub(crate) const MINIMUM_READING_CHARACTERS: usize = 2;
 /// approximately negative log probabilities scaled by 500, so this requires
 /// roughly a 2.7:1 advantage. Explicit Space conversion remains unrestricted.
 const MINIMUM_COST_MARGIN: i32 = 500;
+const MAXIMUM_PREDICATE_READING_CHARACTERS: usize = 8;
 
 /// Incomplete short paths are especially volatile while the next kana is
 /// still arriving. Require a wider gap only for structurally suspicious
@@ -72,8 +73,40 @@ pub(crate) enum Decision {
     /// Keep it literal until delayed ranking runs, and remember that the next
     /// synchronous extension must not be treated as a stable boundary.
     DeferredFragile(String),
-    Ambiguous(String),
+    Ambiguous(String, Option<AlignedPrefix>),
     Literal,
+}
+
+/// Byte boundaries of complete winning segments already visible in
+/// the previous preview. Carry the offsets instead of rerunning Viterbi.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AlignedPrefix {
+    pub(crate) reading_end: usize,
+    pub(crate) surface_end: usize,
+    pub(crate) starts_with_month: bool,
+}
+
+fn ambiguous(best: &Conversion, previous: Option<&str>) -> Decision {
+    let aligned = previous.and_then(|previous| {
+        let mut reading_end = 0;
+        let mut surface_end = 0;
+        for segment in &best.segments {
+            if !previous[surface_end..].starts_with(&segment.surface) {
+                break;
+            }
+            reading_end += segment.reading.len();
+            surface_end += segment.surface.len();
+        }
+        (surface_end > 0).then_some(AlignedPrefix {
+            reading_end,
+            surface_end,
+            starts_with_month: best
+                .segments
+                .first()
+                .is_some_and(|s| is_calendar_month(&s.reading, &s.surface)),
+        })
+    });
+    Decision::Ambiguous(best.surface.clone(), aligned)
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +711,88 @@ fn is_kanji(character: char) -> bool {
     matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
 }
 
+/// Restore the case particle's connection cost for a short predicate
+/// after a sealed bunsetsu. Exclude unfinished stems (e.g. 書い in
+/// をかいせつ) and require both paths to respect the display boundary.
+fn case_particle_predicate(
+    dictionary: &Dictionary,
+    reading: &str,
+    marked_prefix: &str,
+) -> Option<Decision> {
+    let particle = marked_prefix.chars().next_back()?;
+    if !matches!(particle, 'を' | 'に' | 'へ')
+        || reading.chars().count() > MAXIMUM_PREDICATE_READING_CHARACTERS
+        || !(reading.ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る'])
+            || reading.ends_with("たい")
+            || reading.ends_with("ました"))
+    {
+        return None;
+    }
+    let joined = format!("{particle}{reading}");
+    let edge = &joined[..particle.len_utf8()];
+    let paths = dictionary.convert_n_best_with_surface_prefix(&joined, edge, INITIAL_PATH_LIMIT);
+    let [best, other] = paths.as_slice() else {
+        return None;
+    };
+    if !paths.iter().all(|path| {
+        path.segments
+            .first()
+            .is_some_and(|segment| segment.reading == edge && segment.surface == edge)
+    }) {
+        return None;
+    }
+    let target = best.surface.strip_prefix(edge)?;
+    if !target.starts_with(is_kanji)
+        || !target.ends_with(crate::is_hiragana_or_mark)
+        || contains_decimal_digit(target)
+        || other.cost.saturating_sub(best.cost) < MINIMUM_COST_MARGIN
+    {
+        return None;
+    }
+    Some(Decision::Confident(Surface {
+        text: target.to_owned(),
+        ends_bunsetsu: false,
+        prefix_fragile: false,
+    }))
+}
+
+fn dictionary_override(reading: &str, surface: &str, stable: Option<&str>) -> Decision {
+    if surface == reading {
+        return Decision::Literal;
+    }
+    let candidate = Surface {
+        text: surface.to_owned(),
+        ends_bunsetsu: false,
+        prefix_fragile: false,
+    };
+    if stable == Some(surface) {
+        Decision::StableExtension(candidate)
+    } else {
+        Decision::Confident(candidate)
+    }
+}
+
+/// A kana-only dictionary phrase can outrank the already displayed
+/// spelling on its final key (よろしくお願いします). Require a close,
+/// exact runner-up before retaining the converted version.
+fn literal_winner(
+    reading: &str,
+    stable: Option<&str>,
+    best: &Conversion,
+    runner_up: Option<&Conversion>,
+) -> Decision {
+    if let Some(path) = runner_up
+        && stable == Some(path.surface.as_str())
+        && path.surface != reading
+        && reading.chars().count() >= MINIMUM_PERSONALIZED_READING_CHARACTERS
+        && !contains_decimal_digit(&path.surface)
+        && path.cost.saturating_sub(best.cost) <= MAXIMUM_PERSONALIZED_COST_GAP
+    {
+        return Decision::StableExtension(Surface::from_conversion(path));
+    }
+    Decision::Literal
+}
+
 pub(crate) fn decide(
     dictionary: &Dictionary,
     user_data: &UserData,
@@ -688,29 +803,7 @@ pub(crate) fn decide(
     display: DisplaySurfaces<'_>,
 ) -> Decision {
     if let Some(surface) = user_data.exact_dictionary_surfaces(reading).next() {
-        return if surface == reading {
-            Decision::Literal
-        } else if display.stable == Some(surface) {
-            Decision::StableExtension(Surface {
-                text: surface.to_owned(),
-                ends_bunsetsu: false,
-                prefix_fragile: false,
-            })
-        } else {
-            Decision::Confident(Surface {
-                text: surface.to_owned(),
-                ends_bunsetsu: false,
-                prefix_fragile: false,
-            })
-        };
-    }
-
-    let conversions = dictionary.convert_n_best(reading, INITIAL_PATH_LIMIT);
-    let Some(best) = conversions.first() else {
-        return Decision::Literal;
-    };
-    if best.surface == reading && preferred.contextual.is_none() {
-        return Decision::Literal;
+        return dictionary_override(reading, surface, display.stable);
     }
 
     let personalized_surface =
@@ -724,6 +817,20 @@ pub(crate) fn decide(
     let preferred_surface = personalized_surface
         .or(preferred.contextual)
         .or(preferred.neural);
+    if let Some(prefix) = display.marked_prefix
+        && preferred_surface.is_none()
+        && let Some(predicate) = case_particle_predicate(dictionary, reading, prefix)
+    {
+        return predicate;
+    }
+    let conversions = dictionary.convert_n_best(reading, INITIAL_PATH_LIMIT);
+    let Some(best) = conversions.first() else {
+        return Decision::Literal;
+    };
+    if best.surface == reading && preferred.contextual.is_none() {
+        return literal_winner(reading, display.stable, best, conversions.get(1));
+    }
+
     let initial_runner_up = conversions
         .iter()
         .find(|conversion| conversion.surface != best.surface);
@@ -764,20 +871,23 @@ pub(crate) fn decide(
     if best.surface == reading {
         return Decision::Literal;
     }
+    if let Some(candidate) = continued_month(dictionary, reading, best, display.previous) {
+        return Decision::Continuity(candidate);
+    }
     if !implicit_numeric_surface_is_supported(best, ranked, reading, display.marked_prefix) {
         return rejected_implicit_numeric_decision(display.stable, reading);
     }
     if long_unmarked_implicit_numeric
         && implicit_numeric_phrase_has_close_local_challenger(dictionary, best)
     {
-        return Decision::Ambiguous(best.surface.clone());
+        return ambiguous(best, display.previous);
     }
     if display.stable.is_none()
         && display.marked_prefix.is_none()
         && display.protected_pending_prefix.is_none()
         && trailing_fragment_has_close_local_challenger(dictionary, best)
     {
-        return Decision::Ambiguous(best.surface.clone());
+        return ambiguous(best, display.previous);
     }
     decide_ranked_surface(
         dictionary,
@@ -788,6 +898,209 @@ pub(crate) fn decide(
         display,
         defer_fragile_exact_words,
     )
+}
+
+/// An isolated small kana cannot start a new word. Keep the syllable
+/// together instead of showing parses like 便器ょ. A costly single
+/// ideograph at the same edge (入呂 for にゅうりょ) is similarly fragile.
+fn unfinished_kana_tail(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    stable: Option<&str>,
+) -> Option<String> {
+    let last = best.segments.last()?;
+    // A calendar expression may outrank its kanji spelling by exactly
+    // the display margin even when the following word is incomplete.
+    // Check just the one-kana tail before displaying e.g. 4月の良.
+    if last.reading.chars().count() == 1
+        && last.surface.starts_with(is_kanji)
+        && let Some(stable) = stable
+        && let Some(stem) = stable.strip_suffix(&last.reading)
+        && stem.ends_with("月の")
+        && best.surface.strip_suffix(&last.surface) == Some(stem)
+        && dictionary
+            .convert_n_best(&last.reading, 1)
+            .first()
+            .is_some_and(|local| local.surface == last.reading)
+    {
+        return Some(stable.to_owned());
+    }
+    // Keep a lone phonetic katakana after a kanji word literal. A
+    // following kana can still complete a compound (入力法ほ → 入力方法).
+    if last.reading.chars().count() == 1
+        && last.surface.chars().count() == 1
+        && last.surface.starts_with(is_katakana_letter)
+        && let Some(stable) = stable
+        && let Some(stem) = stable.strip_suffix(&last.reading)
+        && stem.ends_with(is_kanji)
+        && best.surface.strip_suffix(&last.surface) == Some(stem)
+    {
+        return Some(stable.to_owned());
+    }
+    if reading.ends_with(['ゃ', 'ゅ', 'ょ'])
+        && reading.chars().count() <= MAXIMUM_INCOMPLETE_PATH_READING_CHARACTERS
+    {
+        if last.reading.chars().count() == 1 && last.surface == last.reading {
+            let stem = best.segments.iter().rev().nth(1)?;
+            if stem.surface == stem.reading {
+                return None;
+            }
+            let prior = best
+                .surface
+                .strip_suffix(&last.surface)?
+                .strip_suffix(&stem.surface)?;
+            return Some(format!("{prior}{}{}", stem.reading, last.reading));
+        }
+        if last.reading.chars().count() == 2
+            && last.surface.chars().count() == 1
+            && last.cost >= MINIMUM_PREFIX_FRAGILE_KANJI_ENTRY_COST
+            && last.surface.starts_with(is_kanji)
+        {
+            let prior = best.surface.strip_suffix(&last.surface)?;
+            if !prior.is_empty() {
+                return Some(crate::joined_live_surface(prior, &last.reading));
+            }
+        }
+    }
+    let stable = stable?;
+    if (reading.ends_with("ていま") || reading.ends_with("でいま") || reading.ends_with("しま"))
+        && matches!(last.reading.as_str(), "しま" | "いま")
+        && last.surface.starts_with(is_kanji)
+        && let Some(prefix) = best.surface.strip_suffix(&last.surface)
+        && stable.strip_suffix(&last.reading) == Some(prefix)
+        && !contains_decimal_digit(stable)
+        && stable != reading
+    {
+        return Some(stable.to_owned());
+    }
+    None
+}
+
+/// The final す can make an entire phrase in kana cheaper than the
+/// already displayed spelling. Check that spelling directly instead of
+/// widening the full search for every key.
+fn continued_polite_phrase(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    display: DisplaySurfaces<'_>,
+) -> Option<Surface> {
+    let previous = display.previous?;
+    let last = best.segments.last()?;
+    if !reading.ends_with("ます")
+        || !previous.ends_with('ま')
+        || last.surface != last.reading
+        || last.reading.chars().count() < MINIMUM_PERSONALIZED_READING_CHARACTERS
+        || best.surface.starts_with(previous)
+        || contains_decimal_digit(previous)
+    {
+        return None;
+    }
+    let candidate = crate::joined_live_surface(previous, "す");
+    let path = exact_surface_path(dictionary, reading, &candidate)?;
+    (path.cost.saturating_sub(best.cost) <= MAXIMUM_PERSONALIZED_COST_GAP)
+        .then(|| Surface::from_conversion(&path))
+}
+
+/// Distinguish a close kana spelling from competing kanji meanings.
+/// Require matching segmentation, one kana-only alternative, and a
+/// completed predicate. Never lower the bar for 晴れます vs 腫れます.
+fn predicate_has_literal_alternative(best: &Conversion, other: &Conversion) -> bool {
+    if other.cost.saturating_sub(best.cost) < MINIMUM_COST_MARGIN / 2
+        || best.segments.len() != other.segments.len()
+        || contains_decimal_digit(&best.surface)
+    {
+        return false;
+    }
+    let mut differences = best
+        .segments
+        .iter()
+        .zip(&other.segments)
+        .enumerate()
+        .filter(|(_, (a, b))| a.surface != b.surface || a.reading != b.reading);
+    let Some((index, (word, literal))) = differences.next() else {
+        return false;
+    };
+    if differences.next().is_some()
+        || word.reading != literal.reading
+        || literal.reading != literal.surface
+        || !word.surface.contains(is_kanji)
+        || word.reading.chars().count() < 3
+    {
+        return false;
+    }
+    let tail = &best.segments[index + 1..];
+    match tail {
+        [ending] if ending.surface == "ます" => word.surface.ends_with(crate::is_hiragana),
+        [stem, end] if stem.surface == "まし" && end.surface == "た" => {
+            word.surface.ends_with(crate::is_hiragana)
+        }
+        [object, verb, ..] if object.surface == "を" => {
+            verb.surface.starts_with(is_kanji)
+                && verb.surface.ends_with(crate::is_hiragana)
+                && (best.surface.ends_with("ます")
+                    || best.surface.ends_with("ました")
+                    || best.surface.ends_with('る'))
+        }
+        _ => false,
+    }
+}
+
+/// An ambiguous noun suffix can make a different homophone win for just
+/// one key (変換せ → 返還性 → 変換精度). Require both paths to have
+/// the same suffix and a complete alternative spelling of the prior stem.
+fn continuing_noun_stem<'a>(
+    best: &Conversion,
+    other: &'a Conversion,
+    previous: &str,
+) -> Option<&'a str> {
+    let [stem, suffix] = other.segments.as_slice() else {
+        return None;
+    };
+    let [winner, ending] = best.segments.as_slice() else {
+        return None;
+    };
+    if other.cost.saturating_sub(best.cost) >= MINIMUM_INCOMPLETE_PATH_COST_MARGIN
+        || suffix != ending
+        || winner.reading != stem.reading
+        || !stem.surface.ends_with(is_kanji)
+        || !winner.surface.ends_with(is_kanji)
+        || !suffix.surface.starts_with(is_kanji)
+        || suffix.surface.chars().count() != 1
+        || suffix.reading.chars().count() != 2
+        || contains_decimal_digit(previous)
+        || !crate::is_one_kana_extension(previous.strip_prefix(&stem.surface)?, &suffix.reading)
+    {
+        return None;
+    }
+    Some(&other.surface)
+}
+
+/// A close alternative to the left of a completed predicate need not
+/// prevent conversion if both paths agree and the predicate wins locally.
+fn shared_predicate_has_local_support(
+    dictionary: &Dictionary,
+    best: &Conversion,
+    runner_up: &Conversion,
+    previous: &str,
+) -> bool {
+    let Some(last) = best.segments.last() else {
+        return false;
+    };
+    let Some(prefix) = best.surface.strip_suffix(&last.surface) else {
+        return false;
+    };
+    !contains_decimal_digit(&best.surface)
+        && runner_up.segments.last() == Some(last)
+        && last.surface.starts_with(is_kanji)
+        && last.surface.ends_with(crate::is_hiragana_or_mark)
+        && last.reading.chars().count() >= 3
+        && prefix.ends_with(crate::is_live_boundary_particle_character)
+        && previous
+            .strip_prefix(prefix)
+            .is_some_and(|tail| last.reading.starts_with(tail))
+        && changed_segment_has_local_continuity_margin(dictionary, best, prefix.chars().count())
 }
 
 fn decide_ranked_surface(
@@ -803,6 +1116,19 @@ fn decide_ranked_surface(
         !best.surface.starts_with(prefix)
             && !rewrites_pending_boundary_as_katakana(&best.surface, prefix)
     });
+    if !protects_pending_prefix
+        && let Some(other) = runner_up
+        && let Some(previous) = display.previous
+        && let Some(surface) = continuing_noun_stem(best, other, previous)
+    {
+        return Decision::Continuity(surface.to_owned());
+    }
+    if let Some(surface) = continued_polite_phrase(dictionary, reading, best, display) {
+        return Decision::StableExtension(surface);
+    }
+    if let Some(surface) = unfinished_kana_tail(dictionary, reading, best, display.stable) {
+        return Decision::ProtectedLiteral(surface);
+    }
     let mut required_margin = live_display_cost_margin(best, display.marked_prefix);
     if protects_pending_prefix && display.stable.is_some() {
         required_margin = required_margin.max(MINIMUM_PENDING_PREFIX_REWRITE_COST_MARGIN);
@@ -810,6 +1136,22 @@ fn decide_ranked_surface(
     if let Some(runner_up) = runner_up
         && runner_up.cost.saturating_sub(best.cost) < required_margin
     {
+        if !protects_pending_prefix
+            && required_margin == MINIMUM_COST_MARGIN
+            && predicate_has_literal_alternative(best, runner_up)
+        {
+            return Decision::Continuity(best.surface.clone());
+        }
+        if !protects_pending_prefix
+            && shared_predicate_has_local_support(
+                dictionary,
+                best,
+                runner_up,
+                display.previous.unwrap_or(reading),
+            )
+        {
+            return Decision::Continuity(best.surface.clone());
+        }
         // A ranking can briefly flip at an incomplete suffix boundary. Keep
         // the previous literal extension only when that exact complete surface
         // exists in the already-fetched lattice and remains inside the same
@@ -854,7 +1196,10 @@ fn decide_ranked_surface(
         }) {
             return Decision::Continuity(best.surface.clone());
         }
-        return Decision::Ambiguous(best.surface.clone());
+        // Suffix searches receive only a literal extension of the
+        // previous display. Its aligned portion is checked against the
+        // actual previous reading and surface by the caller.
+        return ambiguous(best, display.previous.or(display.stable));
     }
     if defer_fragile_exact_words
         && display.stable.is_none()
@@ -1186,6 +1531,34 @@ fn implicit_numeric_surface_is_supported(
         })
 }
 
+/// The first kana of から or まで can change the winning split (3月ま vs
+/// さんが妻). Only keep an existing month with an exact dictionary path.
+fn continued_month(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    previous: Option<&str>,
+) -> Option<String> {
+    let previous = previous?;
+    let month = reading.strip_suffix(['か', 'ま'])?;
+    if !is_calendar_month(month, previous) {
+        return None;
+    }
+    let candidate = crate::joined_live_surface(previous, &reading[month.len()..]);
+    (best.surface == candidate
+        || exact_surface_path(dictionary, reading, &candidate).is_some_and(|path| {
+            path.cost.saturating_sub(best.cost) < MINIMUM_INCOMPLETE_PATH_COST_MARGIN
+        }))
+    .then_some(candidate)
+}
+
+fn is_calendar_month(reading: &str, surface: &str) -> bool {
+    reading.ends_with("がつ")
+        && surface
+            .strip_suffix('月')
+            .is_some_and(|digits| matches!(digits.parse::<u8>(), Ok(1..=12)))
+}
+
 fn numeric_segment_is_supported(
     conversion: &Conversion,
     index: usize,
@@ -1212,6 +1585,24 @@ fn numeric_segment_is_supported(
                 && marked_prefix_surface.is_none()
                 && conversion.segments.len() == 2
                 && index == 1);
+    }
+    // A dictionary month contains its own counter (しがつ → 4月).
+    // Do not treat the start of e.g. いちがつよい as a date.
+    if is_calendar_month(&segment.reading, &segment.surface)
+        && (index == 0
+            || conversion.segments.get(index - 1).is_some_and(|previous| {
+                previous.surface.ends_with('年')
+                    || previous.surface.ends_with(crate::is_live_fallback_boundary)
+                    || (previous.reading == previous.surface
+                        && is_bunsetsu_particle(&previous.reading))
+            }))
+        && following.is_none_or(|next| {
+            next.reading == next.surface
+                && (is_bunsetsu_particle(&next.reading)
+                    || next.reading.starts_with(crate::is_live_fallback_boundary))
+        })
+    {
+        return true;
     }
     if following.is_some_and(|following| is_numeric_unit(&following.surface)) {
         return true;
@@ -1360,26 +1751,29 @@ pub(crate) fn conversion_ends_bunsetsu(conversion: &Conversion) -> bool {
     let Some(last) = conversion.segments.last() else {
         return false;
     };
-    last.reading == last.surface
-        && matches!(
-            last.reading.as_str(),
-            "は" | "が"
-                | "や"
-                | "を"
-                | "に"
-                | "へ"
-                | "と"
-                | "で"
-                | "も"
-                | "の"
-                | "から"
-                | "まで"
-                | "より"
-                | "こそ"
-                | "さえ"
-                | "しか"
-                | "だけ"
-                | "ほど"
-                | "って"
-        )
+    last.reading == last.surface && is_bunsetsu_particle(&last.reading)
+}
+
+fn is_bunsetsu_particle(reading: &str) -> bool {
+    matches!(
+        reading,
+        "は" | "が"
+            | "や"
+            | "を"
+            | "に"
+            | "へ"
+            | "と"
+            | "で"
+            | "も"
+            | "の"
+            | "から"
+            | "まで"
+            | "より"
+            | "こそ"
+            | "さえ"
+            | "しか"
+            | "だけ"
+            | "ほど"
+            | "って"
+    )
 }

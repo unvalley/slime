@@ -244,8 +244,13 @@ mod tests {
     #[test]
     fn literal_tail_can_still_grow_into_a_word() {
         let mut engine = compose("tashikameruhitsuyo");
-        let (token, _) = engine.prepare_settled_live().unwrap();
-        engine.apply_settled_live(token, "確かめるひつよ");
+        // The eight-kana stem is too short to trigger inference. Inject
+        // a matching prefix to exercise the display rule independently.
+        assert!(engine.prepare_settled_live().is_none());
+        engine.settled = Some(LiveStablePrefix {
+            reading: engine.resolved_reading(),
+            surface: "確かめるひつよ".to_owned(),
+        });
         engine.handle(InputEvent::Character('u'));
         assert_eq!(engine.snapshot().preedit, "確かめる必要");
     }

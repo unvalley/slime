@@ -73,3 +73,14 @@ python3 scripts/ime-comparison/deletion.py
 `completion.py` は GSD train の名詞・固有名詞から、読みが6文字以上ある語を抽出し、同じ読みと表記の組を一度ずつ評価する。末尾2文字を省き、辞書外の単語や候補なしも分母に含める。元の辞書内テストとは別に、上位1件・3件の改善と悪化をそれぞれ数える。どちらかで旧版の正解を落としたら失敗する。
 
 `deletion.py` は入力途中と入力後の表示から空になるまで Delete を繰り返し、毎回末尾の1文字だけが消え、意図しない確定がないことを確認する。結合文字の境界、削除後の追加入力、変換し直した結果の確定はRustテストで検証する。
+
+## 入力途中の回帰チェック
+
+同じ入力を使って旧版と新版を別々のフォルダに記録する。キー入力、期待値、件数が異なる結果は比較を中止する。旧版だけが正解した入力は `losses.json` で確認できる。1件でも正解を落とした場合や、変換済み文字の書き換え・かなへの巻き戻し・文節境界の変更・数字の混入のいずれかが総数で増えた場合に失敗する。
+
+```sh
+for suite in sentences words; do
+  python3 scripts/evaluate-live-stability.py --suite "$suite" --evaluator "$BEFORE_EVALUATOR" --output target/previous
+  python3 scripts/evaluate-live-stability.py --suite "$suite" --evaluator "$AFTER_EVALUATOR" --output target/current --baseline target/previous
+done
+```

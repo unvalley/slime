@@ -180,14 +180,51 @@ def sentence_violations(failures):
             yield case["index"], match, case["input"], case["final_preedit"]
 
 
+def incorrect(failures):
+    return {case["index"]: case["final_preedit"] for case in failures
+            if case["final_preedit"] not in case["expected_output"]}
+
+
+def compare_baseline(directory, items, misses, metrics):
+    """Gains on other inputs must never cancel out a lost correct answer."""
+    expected = {item["index"]: item for item in items}
+    before = {}
+    count = 0
+    for path in directory.glob("input-*.json"):
+        shard = json.loads(path.read_bytes())
+        result = json.loads(path.with_name(path.name.replace("input-", "results-")).read_bytes())
+        if result["items"] != len(shard):
+            raise ValueError(f"Incomplete baseline shard: {path}")
+        for item in shard:
+            if expected.pop(item["index"], None) != item:
+                raise ValueError(f"Different or duplicate baseline input: {item['index']}")
+        before.update(incorrect(result["failures"]))
+        count += len(shard)
+    old = json.loads((directory / "metrics.json").read_bytes())
+    if expected or count != old["items"] or count - len(before) != old["matched"]:
+        raise ValueError(f"Baseline is incomplete or has a different corpus: {directory}")
+    lost = sorted(misses.keys() - before.keys())
+    metrics["gains"] = len(before.keys() - misses.keys())
+    metrics["losses"] = len(lost)
+    metrics["stability_regressions"] = [
+        key for key in ("rewritten_kanji_katakana", "kana_reversion_events",
+                        "sealable_rewrite_events", "numeric_injection_steps")
+        if metrics[key] > old[key]
+    ]
+    return lost
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evaluator", type=Path, default=ROOT / "target/release/slime-live-transition-evaluate")
     parser.add_argument("--output", type=Path, default=ROOT / "target/evaluation/live-stability")
     parser.add_argument("--suite", choices=("words", "sentences"), default="sentences")
+    parser.add_argument("--baseline", type=Path, help="Earlier output directory for the same corpus")
     parser.add_argument("--jobs", type=int, choices=range(1, 17), default=4)
     args = parser.parse_args()
     directory = args.output / args.suite
+    if args.baseline and (args.baseline / args.suite).resolve() == directory.resolve():
+        parser.error("Use separate output and baseline directories")
     directory.mkdir(parents=True, exist_ok=True)
     items = list(words() if args.suite == "words" else sentences())
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -201,9 +238,14 @@ def main():
         "items", "steps", "rewritten_kanji_katakana", "kana_reversion_events",
         "sealable_rewrite_events", "numeric_injection_steps",
     )}
-    metrics["matched"] = len(items) - sum(
-        case["final_preedit"] not in case["expected_output"] for case in failures
-    )
+    misses = incorrect(failures)
+    metrics["matched"] = len(items) - len(misses)
+    if args.baseline:
+        lost = compare_baseline(args.baseline / args.suite, items, misses, metrics)
+        (directory / "losses.json").write_text(
+            json.dumps({index: misses[index] for index in lost}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     if args.suite == "words":
         rows = sorted(suspicious_words(items, failures))
         with (directory / "review.tsv").open("w", encoding="utf-8", newline="") as output:
@@ -221,7 +263,10 @@ def main():
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
     (directory / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
-    # Compare against ae65ee1. Keeping everything literal cannot pass.
+    if args.baseline and (metrics["losses"] or metrics["stability_regressions"]):
+        raise SystemExit(f"Paired regression found. See {directory}")
+
+    # Keep coverage and stability floors even without a local baseline.
     if args.suite == "sentences":
         if metrics["forbidden_previews"]:
             raise SystemExit(f"Transient misconversion found. See {directory / 'violations.tsv'}")

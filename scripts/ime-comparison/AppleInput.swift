@@ -69,6 +69,7 @@ func capture() throws {
     let inputs = try JSONDecoder().decode([[String]].self, from: data)
     var rows: [[String]] = []
     let predictions = CommandLine.arguments.dropFirst(4).first == "--predictions"
+    let livePause = CommandLine.arguments.dropFirst(4).first == "--live-pause"
     let start = Date()
     for input in inputs {
         try autoreleasepool {
@@ -105,6 +106,15 @@ func capture() throws {
                 return
             }
             let live = view.string
+            if livePause {
+                settle(1.0)
+                guard app.isActive, window.isKeyWindow, window.firstResponder === view,
+                      context.selectedKeyboardInputSource == apple else { throw ProbeError.lostFocus }
+                rows.append([input[0], input[1], live, view.string])
+                if view.hasMarkedText() { try send("\u{1b}") }
+                if view.hasMarkedText() { try send("\u{1b}") }
+                return
+            }
             try send(" ")
             let space = view.string
             var tab = ""

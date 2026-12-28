@@ -2,6 +2,17 @@
 //! the vocabulary, especially for dense prefixes such as しょう.
 use super::{BTreeMap, Entry, HashMap, Path, env, fs};
 
+// Frequencies of suffixes, time expressions and names
+// also include their uses inside other words. Discount
+// that evidence when proposing a new independent noun.
+fn independent_noun_penalty(left_id: u16) -> i32 {
+    match left_id {
+        1841 | 1851 | 1927 => 0,
+        1931 => 6000,
+        _ => 3500,
+    }
+}
+
 pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
     println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_FREQUENCIES");
     write_vectors(output);
@@ -23,7 +34,7 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 )
             })
             .collect();
-        let mut groups = BTreeMap::<&str, Vec<(i32, &str, &str)>>::new();
+        let mut groups = BTreeMap::<&str, Vec<(i32, &str, &str, i32)>>::new();
         for (reading, entries) in words {
             let length = reading.chars().count();
             if !(4..=17).contains(&length)
@@ -50,22 +61,25 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 if cost > 3500 {
                     continue;
                 }
+                let penalty = independent_noun_penalty(entry.left_id);
                 for n in 1..=5.min(length - 3) {
                     let prefix = &reading[..(length - n) * 'あ'.len_utf8()];
                     // A single extra kana saves little typing. Longer
                     // predictions need stronger lexical evidence.
                     let distance = [0, 1600, 0, 1600, 3500, 4800][n];
-                    groups
-                        .entry(prefix)
-                        .or_default()
-                        .push((cost + distance, reading, surface));
+                    groups.entry(prefix).or_default().push((
+                        cost + distance,
+                        reading,
+                        surface,
+                        penalty,
+                    ));
                 }
             }
         }
         for (prefix, mut entries) in groups {
             entries.sort_unstable();
             let mut emitted = Vec::with_capacity(20);
-            for (score, reading, surface) in entries {
+            for (score, reading, surface, penalty) in entries {
                 if score > 3500 || emitted.len() >= 20 {
                     break;
                 }
@@ -81,6 +95,8 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 }
                 emitted.push(surface);
                 data.push_str(&score.to_string());
+                data.push('\t');
+                data.push_str(&penalty.to_string());
                 data.push('\t');
                 data.push_str(reading);
                 data.push('\t');

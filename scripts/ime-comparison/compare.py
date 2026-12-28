@@ -31,7 +31,7 @@ class Slime:
         return cls(root / "Frameworks/libslime_ffi.dylib", root / "Resources/SlimeNeuralModel.gguf")
 
     def __init__(self, path, model=None):
-        lib = c.CDLL(str(path.resolve()))
+        self.lib = lib = c.CDLL(str(path.resolve()))
 
         def bind(name, result, *arguments):
             method = getattr(lib, "slime_" + name)
@@ -120,7 +120,7 @@ def load_engine(args, *, baseline=False):
     return Slime.installed(bundle) if bundle else Slime(library)
 
 
-def capture(inputs, dest, *, predictions=False):
+def capture(inputs, dest, *, predictions=False, live_pause=False):
     checkpoint = dest.with_suffix(".partial")
     rows = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
     if [r[:2] for r in rows] != inputs[:len(rows)]:
@@ -149,7 +149,8 @@ def capture(inputs, dest, *, predictions=False):
         prior = current()
         try:
             subprocess.run(["open", "-n", "-W", "--stderr", folder / "error.log", app,
-                            "--args", raw, output, prior, *(["--predictions"] if predictions else [])], check=True)
+                            "--args", raw, output, prior, *(["--predictions"] if predictions else []),
+                            *(["--live-pause"] if live_pause else [])], check=True)
         finally:
             if current() == "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese" and current() != prior:
                 subprocess.run([register, app, "com.unvalley.SlimeComparison", "--select-id", prior], check=True)

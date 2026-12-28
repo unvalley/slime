@@ -3,6 +3,8 @@
 //! The first version returns a compact JSON action list. This keeps Swift-side
 //! integration simple while the action schema is still evolving.
 
+mod settled_live;
+
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};

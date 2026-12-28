@@ -184,3 +184,21 @@ for n in 1 2 3; do
   done
 done
 ```
+
+### ライブ変換の待ち時間と途中の書き換え
+
+```sh
+s=scripts/ime-comparison
+app="$HOME/Library/Input Methods/Slime.app"
+out=target/evaluation/ime-comparison
+python3 "$s/transitions.py" --baseline-bundle "$PREVIOUS_APP" --bundle "$app"
+python3 "$s/live.py" --bundle "$app" --output "$out/general-live.tsv" \
+  --apple-sample "$out/apple-pause.json" --capture-apple-sample
+```
+
+一般文2,000件の Apple 参照値は sentences.py で先に採取する。
+`--capture-apple-sample` は Apple 日本語入力に切り替え、専用ウィンドウで先頭から20件おきに100件を入力する。各文で最後のキー直後と1秒後を採取する。再利用時はこのオプションだけを外す。採取しない場合は `--apple-sample` も省ける。保存済みの TSV だけで再集計するには `--summarize` を付ける。
+
+Slime は高精度版の FFI にキーを連続で送り、末尾で一度だけ休止する。入力中のエンジンに Space は送らない。複製側で変換候補の検索と再評価を行う。同じ結果を2回届けても再描画されず、確定や候補選択が起きないことを検査する。TSV の settled は再評価後の文字列で、集計時には200msの待機と処理時間の和が1秒を超えた行を入力直後の表記に戻す。AppKit の通信、描画、他の入力欄の処理待ちは含まない。
+
+transitions.py は休止を挟まず、各キーの表示を記録する。語尾の未確定英字を除き、漢字かカタカナを含む部分が変わったとき、最初に異なる位置までの表記を追跡する。変更前に戻った回数を reverted、さらに別の表記に変わった回数を changed_again とする。正しい複合語への更新も含むので、誤変換数とは区別する。どちらかの回数が増えるか最終完全一致数が減ると失敗する。

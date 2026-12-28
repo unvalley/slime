@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct SlimeHandle SlimeHandle;
+typedef struct SlimeLiveJob SlimeLiveJob;
 
 typedef struct SlimeBuffer {
   uint8_t *data;
@@ -149,6 +150,14 @@ uint32_t slime_enable_neural_rescoring_with_profile(
     SlimeHandle *handle, const uint8_t *model_path, size_t model_path_len,
     uint32_t profile);
 uint32_t slime_neural_rescoring_status(void);
+/* Prepare and apply on the input thread. Run operates exclusively on a
+   detached snapshot. Never destroy or apply a job until run has returned.
+   Every non-null job must be destroyed, even when cancelled. */
+SlimeLiveJob *slime_live_prepare(const SlimeHandle *handle);
+bool slime_live_run(SlimeLiveJob *job);
+SlimeBuffer slime_live_apply(SlimeHandle *handle, const SlimeLiveJob *job);
+void slime_live_destroy(SlimeLiveJob *job);
+
 SlimeBuffer slime_process(SlimeHandle *handle, uint32_t event_kind, uint32_t value);
 /* Calls callback synchronously for each action. All views are borrowed only
    for that callback; the callback must not retain them, unwind, or re-enter

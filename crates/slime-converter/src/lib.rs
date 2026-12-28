@@ -2689,11 +2689,12 @@ impl Dictionary {
         &self,
         prefix: &str,
         lead: &str,
+        automatic: bool,
     ) -> Vec<(&'static str, &'static str)> {
         if self.bundled.is_none() {
             return Vec::new();
         }
-        continuations::rank(compact::continuations(prefix), lead)
+        continuations::rank(compact::continuations(prefix), lead, automatic)
     }
 
     /// Rare fragments and productive verb stems are often the beginning

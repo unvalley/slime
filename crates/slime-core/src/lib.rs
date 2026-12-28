@@ -20,6 +20,7 @@ mod domain_dictionaries;
 mod english_reverse;
 mod live_conversion;
 mod session_history;
+mod settled_live;
 mod text_transform;
 mod typo_correction;
 mod user_data;
@@ -2338,6 +2339,8 @@ pub struct SlimeEngine {
     transformed_surface: Option<String>,
     preferences: EnginePreferences,
     live_preview: Option<LivePreview>,
+    settled: Option<LiveStablePrefix>,
+    held_preview: Option<LiveStablePrefix>,
     live_preview_suppressed: bool,
     edit: SurfaceEdit,
     word_completions: WordCompletions,
@@ -2407,6 +2410,8 @@ impl SlimeEngine {
             transformed_surface: None,
             preferences: EnginePreferences::default(),
             live_preview: None,
+            settled: None,
+            held_preview: None,
             live_preview_suppressed: false,
             edit: SurfaceEdit::default(),
             word_completions: WordCompletions::default(),
@@ -2541,6 +2546,8 @@ impl SlimeEngine {
     }
 
     pub fn set_preferences(&mut self, preferences: EnginePreferences) -> Vec<SlimeAction> {
+        self.held_preview = None;
+        self.settled = None;
         self.live_generation = next_live_generation();
         if (!self.preferences.private_mode && preferences.private_mode)
             || (self.preferences.history_learning && !preferences.history_learning)
@@ -2582,6 +2589,8 @@ impl SlimeEngine {
     }
 
     pub fn reload_user_data(&mut self) -> Vec<SlimeAction> {
+        self.held_preview = None;
+        self.settled = None;
         self.live_generation = next_live_generation();
         // A reload can remove the commit retained by the current session.
         // Keeping it would recreate a deleted context edge on the next commit.
@@ -2607,6 +2616,8 @@ impl SlimeEngine {
     /// Breaks the transient left-context chain after an external caret,
     /// document, or input-client boundary without deleting persisted history.
     pub fn reset_context(&mut self) {
+        self.held_preview = None;
+        self.settled = None;
         self.live_generation = next_live_generation();
         self.session_history.reset_context();
     }
@@ -5291,7 +5302,10 @@ impl SlimeEngine {
             ];
         }
 
-        if self.live_preview.is_some() && !self.live_preview_suppressed {
+        if (self.live_preview.is_some() || self.settled.is_some()) && !self.live_preview_suppressed
+        {
+            self.held_preview = None;
+            self.settled = None;
             self.live_preview_suppressed = true;
             return vec![SlimeAction::UpdatePreedit(self.preedit())];
         }
@@ -5455,6 +5469,27 @@ impl SlimeEngine {
     }
 
     fn tail_preedit(&self) -> String {
+        let mut current = self.unsettled_preedit();
+        if (self.held_preview.is_some() || self.settled.is_some())
+            && self.phase() == Phase::Composing
+            && self.transformed_surface.is_none()
+            && !self.completion_selected
+            && !self.live_preview_suppressed
+        {
+            if let Some(held) = &self.held_preview
+                && let Some(tail) = self.reading.strip_prefix(&held.reading)
+            {
+                current = joined_live_surface(&held.surface, tail);
+                current.push_str(self.romaji.preview());
+            }
+            if let Some(prefix) = &self.settled {
+                return self.preserve_settled_prefix(prefix, current);
+            }
+        }
+        current
+    }
+
+    fn unsettled_preedit(&self) -> String {
         if let Some(transformed) = &self.transformed_surface {
             return transformed.clone();
         }
@@ -5555,6 +5590,8 @@ impl SlimeEngine {
     }
 
     fn clear_composition(&mut self) {
+        self.held_preview = None;
+        self.settled = None;
         self.romaji.clear();
         self.reading.clear();
         self.edit.prefix.clear();
@@ -5587,6 +5624,7 @@ impl SlimeEngine {
 
     fn refresh_composition_actions(&mut self) -> Vec<SlimeAction> {
         self.refresh_live_preview();
+        self.resolve_literal_ending();
         let preedit = self.preedit();
         let mut actions = if preedit.is_empty() {
             vec![SlimeAction::Clear]
@@ -5643,6 +5681,7 @@ impl SlimeEngine {
             return;
         }
 
+        let held = self.held_preview.take();
         // When n becomes ny, undo the speculative ん. Only the actual kana
         // participate in conversion, and preedit appends the pending letters.
         let resolved = if pending == "ny"
@@ -5716,6 +5755,8 @@ impl SlimeEngine {
                             && old.surface.ends_with(is_kanji_character)))
                 {
                     self.live_preview = previous;
+                } else {
+                    self.guard_live_rollback(held, previous.as_ref());
                 }
                 return;
             }
@@ -5734,11 +5775,11 @@ impl SlimeEngine {
         }
 
         if can_evaluate
-            && let Some(previous) = previous.filter(|preview| {
+            && let Some(previous) = previous.as_ref().filter(|preview| {
                 resolved.starts_with(&preview.reading) && preview.surface != preview.reading
             })
         {
-            if let Some(surface) = sealable_nonfragile_live_rollback_surface(&previous, &resolved) {
+            if let Some(surface) = sealable_nonfragile_live_rollback_surface(previous, &resolved) {
                 self.set_live_literal_extension_checkpoint_preview(&resolved, surface);
                 return;
             }
@@ -5747,6 +5788,7 @@ impl SlimeEngine {
             });
         }
         self.live_preview = None;
+        self.guard_live_rollback(held, previous.as_ref());
     }
 
     fn refresh_full_live_preview(
@@ -7244,7 +7286,8 @@ impl SlimeEngine {
         }
         let end = r.get(..r.len() - 3 * 'あ'.len_utf8())?;
         for (i, ch) in end
-            .rmatch_indices(is_live_boundary_particle_character)
+            .rmatch_indices(|c| is_live_boundary_particle_character(c) || c == 'ら')
+            .filter(|&(i, ch)| ch != "ら" || r[..i].ends_with('か'))
             .take(3)
         {
             if i == 0 {
@@ -7255,12 +7298,21 @@ impl SlimeEngine {
                 continue;
             }
             let prefix = &r[..offset];
+            // A two-kana particle is a boundary only when the
+            // conversion preserves both kana (から, not 殻).
+            let particle = if ch == "ら" { "から" } else { ch };
+            // A demonstrative or formal noun before a particle can be
+            // complete even without kanji. Do not guess at arbitrary
+            // kana boundaries inside an unfinished word.
+            if prefix.strip_suffix(particle).is_some_and(is_kana_noun_lead) {
+                return Some((prefix.to_owned(), offset));
+            }
             if let Some(boundary) = self
                 .word_completions
                 .boundaries
                 .iter()
                 .rev()
-                .find(|p| p.reading == prefix)
+                .find(|p| p.reading == prefix && p.surface.ends_with(particle))
             {
                 return Some((boundary.surface.clone(), offset));
             }
@@ -7269,7 +7321,7 @@ impl SlimeEngine {
                 .candidates_with_limit(prefix, 1)
                 .into_iter()
                 .next()
-                && candidate.surface.ends_with(ch)
+                && candidate.surface.ends_with(particle)
                 && candidate.surface.contains(is_live_converted_character)
             {
                 return Some((candidate.surface, offset));
@@ -7292,7 +7344,9 @@ impl SlimeEngine {
         {
             return;
         }
-        let mut words = self.dictionary.noun_continuations(suffix, &lead);
+        let mut words = self
+            .dictionary
+            .noun_continuations(suffix, &lead, suggestions.is_empty());
         // A complete loanword can also start an unrelated longer one.
         // Only offer such extensions when they fit the context at least
         // as well as the word already visible (電車のホーム).
@@ -7662,8 +7716,12 @@ impl SlimeEngine {
                 && let Some(tail) = surface.strip_prefix(&lead)
                 && let Some((full, word)) = self
                     .dictionary
-                    .noun_continuations(&prefix[offset..], &lead)
+                    .noun_continuations(&prefix[offset..], &lead, true)
                     .into_iter()
+                    .chain(
+                        self.dictionary
+                            .noun_continuations(&prefix[offset..], &lead, false),
+                    )
                     .find(|&(_, word)| word == tail)
             {
                 self.user_data.record(full, word);
@@ -9160,6 +9218,16 @@ fn is_likely_particle_character(character: char) -> bool {
         character,
         'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'へ' | 'の'
     )
+}
+
+fn is_kana_noun_lead(stem: &str) -> bool {
+    matches!(
+        stem,
+        "こと" | "もの" | "ため" | "ところ" | "とき" | "はず" | "わけ"
+    ) || stem
+        .strip_prefix(['こ', 'そ', 'あ', 'ど'])
+        .is_some_and(|ending| matches!(ending, "れ" | "れら" | "ちら" | "っち"))
+        || matches!(stem, "ここ" | "そこ" | "あそこ" | "どこ")
 }
 
 fn is_live_boundary_particle_character(character: char) -> bool {

@@ -172,6 +172,32 @@ final class RustEngine {
         slime_destroy(handle)
     }
 
+    // Only the independent snapshot crosses the actor boundary. The
+    // controller awaits run() before application or release of this job.
+    final class LiveJob: @unchecked Sendable {
+        fileprivate let pointer: OpaquePointer
+
+        fileprivate init(_ pointer: OpaquePointer) {
+            self.pointer = pointer
+        }
+
+        deinit {
+            slime_live_destroy(pointer)
+        }
+
+        fileprivate func score() -> Bool {
+            slime_live_run(pointer)
+        }
+    }
+
+    func prepareLiveJob() -> LiveJob? {
+        slime_live_prepare(handle).map(LiveJob.init)
+    }
+
+    func applyLiveJob(_ job: LiveJob) throws -> [Action] {
+        try decode(slime_live_apply(handle, job.pointer))
+    }
+
     func process(_ event: Event) throws -> [Action] {
         let collector = TypedActionCollector()
         let context = Unmanaged.passUnretained(collector).toOpaque()
@@ -454,4 +480,15 @@ private func copyString(_ view: SlimeStringView) -> String {
         decoding: UnsafeBufferPointer(start: view.data, count: view.len),
         as: UTF8.self
     )
+}
+
+
+// Serialize across input clients. A job cancelled while queued must not
+// spend inference time or block a newer explicit conversion.
+actor LiveScorer {
+    static let shared = LiveScorer()
+
+    func run(_ job: RustEngine.LiveJob) -> Bool {
+        !Task.isCancelled && job.score()
+    }
 }

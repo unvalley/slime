@@ -11,6 +11,7 @@ final class SlimeController: IMKInputController {
 
     private let engine: RustEngine
     private let candidatePanel: CandidatePanel
+    private var liveTask: Task<Void, Never>?
     private var hasComposition = false
     private var isSegmentedConversion = false
     private var candidateValues: [String] = []
@@ -46,6 +47,7 @@ final class SlimeController: IMKInputController {
     }
 
     deinit {
+        liveTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -63,6 +65,7 @@ final class SlimeController: IMKInputController {
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event, event.type == .keyDown else { return false }
+        liveTask?.cancel()
         guard let inputClient = sender as? (any IMKTextInput & NSObjectProtocol) else {
             return false
         }
@@ -190,6 +193,7 @@ final class SlimeController: IMKInputController {
 
     @discardableResult
     private func process(_ event: RustEngine.Event, client sender: Any!) -> Bool {
+        liveTask?.cancel()
         guard let inputClient = sender as? (any IMKTextInput & NSObjectProtocol) else {
             return false
         }
@@ -205,6 +209,13 @@ final class SlimeController: IMKInputController {
         do {
             let actions = try engine.process(event)
             let forwarded = apply(actions, client: inputClient)
+            if !forwarded, case .character = event, hasComposition,
+               appliedOptions?.liveConversion == true, appliedOptions?.privateMode == false,
+               let marked = actions.last(where: { $0.type == "update_preedit" })?.text,
+               marked.utf8.count >= 3 * 3, marked.utf8.last.map({ $0 >= 128 }) == true
+            {
+                scheduleLiveUpdate(marked, client: inputClient)
+            }
             if forwarded {
                 if hasComposition {
                     commitIfNeeded(client: inputClient)
@@ -218,6 +229,51 @@ final class SlimeController: IMKInputController {
         }
     }
 
+    // Wait for a real pause, then allow at most one update. No timer is
+    // started by an update, Delete, a menu action or a context change.
+    private func scheduleLiveUpdate(
+        _ marked: String, client inputClient: any IMKTextInput & NSObjectProtocol
+    ) {
+        let clientID = ObjectIdentifier(inputClient)
+        let start = DispatchTime.now().uptimeNanoseconds
+        liveTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, !Task.isCancelled,
+                      let client = self.liveClient(clientID, marked: marked),
+                      let job = self.engine.prepareLiveJob()
+                else { return }
+                let range = client.markedRange()
+                let caret = client.selectedRange()
+                guard await LiveScorer.shared.run(job), !Task.isCancelled,
+                      DispatchTime.now().uptimeNanoseconds - start <= 1_000_000_000,
+                      let current = self.liveClient(clientID, marked: marked),
+                      current.markedRange() == range, current.selectedRange() == caret,
+                      !Task.isCancelled
+                else { return }
+                let actions = try self.engine.applyLiveJob(job)
+                _ = self.apply(actions, client: current)
+            } catch {
+                // Typing resumed, or the optional ranking failed.
+            }
+        }
+    }
+
+    private func liveClient(
+        _ expected: ObjectIdentifier, marked: String
+    ) -> (any IMKTextInput & NSObjectProtocol)? {
+        guard hasComposition, !isSegmentedConversion, appliedOptions?.privateMode == false,
+              !InputPrivacySession.isPrivate, !secureEventInputIsEnabled(),
+              let current = client(),
+              ObjectIdentifier(current) == expected
+        else { return nil }
+        let range = current.markedRange()
+        guard range.location != NSNotFound, range.length == marked.utf16.count,
+              current.attributedSubstring(from: range)?.string == marked
+        else { return nil }
+        return current
+    }
+
     @objc private func openSettings(_ sender: Any?) {
         DispatchQueue.main.async {
             SettingsWindowController.shared.present()
@@ -225,6 +281,7 @@ final class SlimeController: IMKInputController {
     }
 
     @objc private func preferencesDidChange() {
+        liveTask?.cancel()
         guard let inputClient = client() else {
             return
         }
@@ -232,6 +289,7 @@ final class SlimeController: IMKInputController {
     }
 
     @objc private func userDataDidChange() {
+        liveTask?.cancel()
         guard let inputClient = client() else {
             return
         }
@@ -402,6 +460,7 @@ final class SlimeController: IMKInputController {
     }
 
     private func selectCandidate(at index: Int, commit: Bool) {
+        liveTask?.cancel()
         guard candidateValues.indices.contains(index), let inputClient = client() else {
             return
         }
@@ -416,6 +475,7 @@ final class SlimeController: IMKInputController {
     }
 
     private func resetTransientContext() {
+        liveTask?.cancel()
         inputContextBoundary.clear()
         needsExternalDocumentContext = true
         do {

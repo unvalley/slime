@@ -40,27 +40,53 @@ pub(crate) fn relevance(lead: &str, word: &str) -> Option<i32> {
     Some(similarity(context_vector(lead)?, vector(word)?))
 }
 
-pub(crate) fn rank(line: &'static str, lead: &str) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn rank(
+    line: &'static str,
+    lead: &str,
+    automatic: bool,
+) -> Vec<(&'static str, &'static str)> {
     if line.is_empty() {
         return Vec::new();
     }
     let context = context_vector(lead);
     let mut fields = line.split('\t');
     let mut results = Vec::new();
-    while let (Some(cost), Some(reading), Some(word)) =
-        (fields.next(), fields.next(), fields.next())
+    while let (Some(cost), Some(penalty), Some(reading), Some(word)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
     {
-        let bonus = context
+        let related = context
             .zip(vector(word))
-            .map_or(0, |(left, right)| similarity(left, right) * 9);
-        let score = cost.parse::<i32>().expect("compiled cost") - bonus;
-        results.push((score, reading, word));
+            .map_or(0, |(a, b)| similarity(a, b));
+        let penalty = penalty.parse::<i32>().expect("compiled penalty");
+        let score = cost.parse::<i32>().expect("compiled cost")
+            + if automatic {
+                // A katakana stem carries phonetic evidence even when
+                // the contextual word is absent from the vector table.
+                let phonetic = if word.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー')) {
+                    2400
+                } else {
+                    0
+                };
+                penalty - related * 14 - phonetic
+            } else {
+                -related * 9
+            };
+        results.push((score, reading, word, related, penalty));
     }
     results.sort_unstable();
+    // A crowded prefix without context or a clear winner should not
+    // open a menu. Preserve independently sourced suggestions.
+    if automatic && results.len() >= 5 {
+        let (score, _, _, related, penalty) = results[0];
+        let required_gap = if penalty > 0 { 2000 } else { 700 };
+        if related < 240 && results[1].0 - score < required_gap {
+            return Vec::new();
+        }
+    }
     results
         .into_iter()
         .take(3)
-        .map(|(_, r, w)| (r, w))
+        .map(|(_, r, w, ..)| (r, w))
         .collect()
 }
 
@@ -69,17 +95,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_automatic_predictions_require_evidence() {
+        let crowded = "5\t0\tかいかん\t会館\t1\t0\tかいかん\t開館\t7\t0\tかいかく\t改革\t3\t0\tかいかい\t開会\t8\t0\tかいかん\t快感";
+        assert_eq!(rank(crowded, "", true), [] as [(&str, &str); 0]);
+        assert_eq!(rank(crowded, "", false)[0].1, "開館");
+        let terms = "1\t3500\tしょうじ\t庄司\t500\t0\tしょうじ\t障子";
+        assert_eq!(rank(terms, "", true)[0].1, "障子");
+        assert_eq!(rank(terms, "", false)[0].1, "庄司");
+    }
+
+    #[test]
     fn bounded_menu_keeps_full_readings_and_uses_cost_without_context() {
-        let entries = "5\tかいかん\t会館\t1\tかいかん\t開館\t7\tかいかく\t改革\t3\tかいかい\t開会";
+        let entries = "5\t0\tかいかん\t会館\t1\t0\tかいかん\t開館\t7\t0\tかいかく\t改革\t3\t0\tかいかい\t開会";
         assert_eq!(
-            rank(entries, ""),
+            rank(entries, "", false),
             [
                 ("かいかん", "開館"),
                 ("かいかい", "開会"),
                 ("かいかん", "会館")
             ]
         );
-        assert_eq!(rank("", "図書館の"), [] as [(&str, &str); 0]);
+        assert_eq!(rank("", "図書館の", true), [] as [(&str, &str); 0]);
     }
 
     #[test]

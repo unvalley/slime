@@ -13,7 +13,7 @@ PUD = ROOT / "target/evaluation/ud-japanese-pud/r2.18/ja_pud-ud-test.conllu"
 PUD_SHA = "7ac51383189bdf5513102f9f8ac7ee1b967d5449f8c2dc1a9108fa21a8f1a688"
 
 
-def corpus(source, checksum, context=False):
+def corpus(source, checksum, context=False, *, finished=False):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Unexpected UD release")
@@ -31,6 +31,10 @@ def corpus(source, checksum, context=False):
         reading = token_reading(surface, token[-1])
         if not re.fullmatch("[ぁ-んー]+", reading):
             preceding.clear()
+            continue
+        if finished:
+            if pos == "NOUN" and re.fullmatch("[ァ-ヶー]{3,}", surface):
+                pairs.add((reading, surface))
             continue
         if pos in {"NOUN", "PROPN"}:
             if not context and len(reading) >= 6:
@@ -53,6 +57,8 @@ def nouns():
 
 
 def cases(suite):
+    if suite == "finished":
+        return sorted(corpus(GSD, GSD_SHA, finished=True))
     context = suite.startswith("context")
     train = corpus(GSD, GSD_SHA, context)
     if suite in ("nouns", "context"):
@@ -71,13 +77,17 @@ def main():
     add_engine_options(parser, baseline=True, required=True)
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
     parser.add_argument("--suite", default="nouns", choices=(
-        "nouns", "validation", "context", "context-validation", "pud", "context-pud",
+        "nouns", "validation", "context", "context-validation", "pud", "context-pud", "finished",
     ))
     parser.add_argument("--omit", type=int, default=2, choices=range(1, 6))
     parser.add_argument("--romaji", action="store_true")
     args = parser.parse_args()
     pairs = cases(args.suite)
-    prefixes = sorted({reading[:-args.omit] for reading, _ in pairs})
+
+    def prompt(reading):
+        return reading if args.suite == "finished" else reading[:-args.omit]
+
+    prefixes = sorted({prompt(reading) for reading, _ in pairs})
     if not pairs:
         raise ValueError("No completion test cases")
     results = {}
@@ -90,16 +100,24 @@ def main():
         writer = csv.writer(out, delimiter="\t")
         writer.writerow(["reading", "expected", "baseline", "current"])
         for reading, expected in pairs:
-            prefix = reading[:-args.omit]
+            prefix = prompt(reading)
             writer.writerow([reading, expected, *("|".join(r[prefix]) for r in results.values())])
     print(args.suite, len(pairs), "distinct prefixes", len(prefixes))
+    if args.suite == "finished":
+        # A new popup and a removed popup on different words do not cancel.
+        previous, current = ({r for r in prefixes if output[r]} for output in results.values())
+        print("menus after full words", len(previous), len(current),
+              "removed", len(previous - current), "added", len(current - previous))
+        if current - previous:
+            raise SystemExit(f"New menus after complete words. See {args.output}")
+        return
     for name, output in results.items():
-        offered = [w == options[0] for r, w in pairs if (options := output[r[:-args.omit]])]
+        offered = [w == options[0] for r, w in pairs if (options := output[prompt(r)])]
         precision = f"{sum(offered) / len(offered):.2%}" if offered else "n/a"
         print(name, "shown", len(offered), "top1 when shown", precision)
     lost = set()
     for k in (1, 3):
-        previous, current = ({(r, w) for r, w in pairs if w in output[r[:-args.omit]][:k]}
+        previous, current = ({(r, w) for r, w in pairs if w in output[prompt(r)][:k]}
                              for output in results.values())
         lost.update(previous - current)
         print(f"top{k}", len(previous), len(current), "gains", len(current - previous),

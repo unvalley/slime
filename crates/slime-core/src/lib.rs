@@ -7471,6 +7471,54 @@ impl SlimeEngine {
         }
     }
 
+    // Wait for the next key before extending a finished loanword. Check
+    // the actual marked word after merging all sources, including history
+    // and phrase continuations, so a fallback cannot reopen the panel.
+    fn completed_word_needs_no_menu(&self, suggestions: &[String]) -> bool {
+        let pending = self.romaji.pending();
+        if !matches!(pending, "" | "n" | "nn") {
+            return false;
+        }
+        let shown = self.tail_preedit();
+        if suggestions.iter().all(|s| s == &shown) {
+            return true;
+        }
+        let reading = if pending.is_empty() {
+            self.reading.as_str()
+        } else {
+            &self.resolved_reading()
+        };
+        if !self.preferences.live_conversion {
+            // Without live conversion, the preedit is still in hiragana.
+            // Only infer the surface from a literal candidate prefix.
+            let Some(word) = suggestions.first().and_then(|s| s.get(..reading.len())) else {
+                return false;
+            };
+            return self.dictionary.prefers_complete_loanword(
+                reading,
+                word,
+                suggestions.iter().map(String::as_str),
+            );
+        }
+        let lead = shown.trim_end_matches(is_katakana_character);
+        let word = &shown[lead.len()..];
+        if word.is_empty() {
+            return shown.contains(is_katakana_character)
+                && Dictionary::protected_sentence_prefix(reading, &shown)
+                    .is_some_and(|(prefix, _)| prefix == shown);
+        }
+        // A literal kana-to-katakana suffix has equal UTF-8 length.
+        // Require an exact dictionary pair before trusting this boundary.
+        let Some(suffix) = reading.get(reading.len().saturating_sub(word.len())..) else {
+            return false;
+        };
+        self.dictionary.prefers_complete_loanword(
+            suffix,
+            word,
+            suggestions.iter().filter_map(|s| s.strip_prefix(lead)),
+        )
+    }
+
     fn refresh_completion_actions(&mut self, include_preedit: bool) -> Vec<SlimeAction> {
         let had_completions = self.candidate_kind == Some(CandidateKind::Completion);
         if self.phase() == Phase::Converting {
@@ -7529,6 +7577,9 @@ impl SlimeEngine {
             }
         }
 
+        if !suggestions.is_empty() && self.completed_word_needs_no_menu(&suggestions) {
+            suggestions.clear();
+        }
         let mut actions = Vec::with_capacity(2);
         if suggestions.is_empty() {
             if had_completions {
@@ -11740,6 +11791,97 @@ mod tests {
             assert_ne!(snapshot.preedit, expected);
             assert_eq!(
                 snapshot.candidates.first().map(String::as_str),
+                Some(expected),
+                "{keys}"
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn finished_loanwords_do_not_offer_untyped_compounds() {
+        for (keys, shown) in [
+            ("reshipi", "レシピ"),
+            ("こーど", "コード"),
+            ("ryourinoreshipi", "料理のレシピ"),
+            ("このこーど", "このコード"),
+            ("そーすこーど", "ソースコード"),
+            ("こーどほかん", "コード補完"),
+            ("pasokonn", "パソコン"),
+            ("かめら", "カメラ"),
+            ("あぷり", "アプリ"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.preedit, shown, "{keys}");
+            assert!(snapshot.candidates.is_empty(), "{snapshot:?}");
+            assert_eq!(
+                engine.handle(InputEvent::AcceptCandidate),
+                [SlimeAction::ForwardKey]
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(shown.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn history_waits_for_a_continuation_even_without_live_conversion() {
+        for live_conversion in [false, true] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            for _ in 0..5 {
+                engine.user_data.record("れしぴぶろぐ", "レシピブログ");
+            }
+            type_text(&mut engine, "れし");
+            assert_eq!(engine.snapshot().candidates[0], "レシピブログ");
+            let actions = engine.handle(InputEvent::Character('ぴ'));
+            assert!(
+                actions.contains(&SlimeAction::HideCandidates),
+                "{actions:?}"
+            );
+            assert_eq!(engine.snapshot().candidates, Vec::<String>::new());
+            type_text(&mut engine, "ぶ");
+            assert_eq!(engine.snapshot().candidates[0], "レシピブログ");
+        }
+    }
+
+    #[test]
+    fn loanword_completion_resumes_on_the_next_key_and_preserves_stems() {
+        for (keys, expected) in [
+            ("reshipib", "レシピブログ"),
+            ("れしぴぶ", "レシピブログ"),
+            ("ko-doh", "コード補完"),
+            ("こーどほ", "コード補完"),
+            ("こーどほかんのせ", "コード補完の精度"),
+            ("madagasu", "マダガスカル"),
+            ("kaiginosukeju", "会議のスケジュール"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            assert_eq!(
+                engine.snapshot().candidates.first().map(String::as_str),
                 Some(expected),
                 "{keys}"
             );

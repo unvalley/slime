@@ -2710,6 +2710,87 @@ impl Dictionary {
         continuations::rank(compact::continuations(prefix), lead, automatic)
     }
 
+    // Only compare costs from the same lexicon. A low cost in an
+    // optional terminology pack reflects priority, not word frequency.
+    fn loanword_cost(&self, reading: &str, word: &str) -> Option<i32> {
+        let mut cost = None;
+        self.bundled?.for_each_exact(reading, |entry| {
+            if entry.surface == word && matches!(entry.left_id, 1841 | 1851 | 1928) {
+                cost = Some(cost.map_or(entry.word_cost, |c: i32| c.min(entry.word_cost)));
+            }
+        });
+        cost
+    }
+
+    /// A common independent word should close the completion panel.
+    /// A cheaper literal extension is evidence of an unfinished stem.
+    #[must_use]
+    pub fn prefers_complete_loanword<'a>(
+        &self,
+        reading: &str,
+        word: &str,
+        extensions: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        // Short suffixes such as ガス in まだガス are often unrelated
+        // to the actual completion (マダガスカル).
+        if word.len() < 3 * 'ア'.len_utf8() || !is_full_katakana_surface(word) {
+            return false;
+        }
+        let Some(cost) = self.loanword_cost(reading, word) else {
+            return false;
+        };
+        let limit = if word.len() >= 5 * 'ア'.len_utf8() {
+            5200
+        } else {
+            4200
+        };
+        if cost > limit {
+            // A compound like ソースコード may be rare as a single entry.
+            // Require independent evidence for both parts in that case.
+            if cost > 6000
+                || word.len() != reading.len()
+                || !word.char_indices().skip(3).take(6).any(|(i, _)| {
+                    word.len() - i >= 3 * 'ア'.len_utf8()
+                        && reading.is_char_boundary(i)
+                        && self
+                            .loanword_cost(&reading[..i], &word[..i])
+                            .is_some_and(|v| v <= 4700)
+                        && self
+                            .loanword_cost(&reading[i..], &word[i..])
+                            .is_some_and(|v| v <= 4700)
+                })
+            {
+                return false;
+            }
+        }
+        for candidate in extensions {
+            let Some(rest) = candidate.strip_prefix(word) else {
+                continue;
+            };
+            if rest.is_empty()
+                || rest.len() > completion::MAX_SUFFIX * 'ア'.len_utf8()
+                || !rest.chars().all(|c| matches!(c, 'ァ'..='ヶ' | 'ー'))
+            {
+                continue;
+            }
+            let mut full = CompactString::from(reading);
+            full.extend(rest.chars().map(|c| {
+                if c == 'ー' {
+                    c
+                } else {
+                    char::from_u32(u32::from(c) - 0x60).unwrap_or(c)
+                }
+            }));
+            if self
+                .loanword_cost(&full, candidate)
+                .is_some_and(|v| v < cost)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Rare fragments and productive verb stems are often the beginning
     /// of a loanword. Require a frequent, independent noun as the base.
     #[must_use]

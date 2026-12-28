@@ -68,7 +68,7 @@ fn is_chain(part: &str) -> bool {
             || (tail.is_empty() && part != "で")
             || matches!(
                 part,
-                "ではな" | "ではない" | "ではなく" | "でなか" | "でなけ"
+                "ではな" | "ではない" | "ではなく" | "でなかった" | "でなか" | "でなけ"
             );
     }
     if let Some(tail) = part.strip_prefix("から") {
@@ -76,6 +76,9 @@ fn is_chain(part: &str) -> bool {
     }
     if let Some(tail) = part.strip_prefix("そうも") {
         return matches!(tail, "" | "な" | "ない");
+    }
+    if part == "っていう" {
+        return true;
     }
     if let Some(tail) = ["っていう", "という", "って"]
         .iter()

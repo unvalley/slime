@@ -212,3 +212,41 @@ transitions.py は休止を挟まず、各キーの表示を記録する。語�
 `python3 scripts/ime-comparison/endings.py --bundle "$app"` は、名詞・動詞・形容詞などに語尾を続けた2,862通りを入力し、語尾の2文字目以降でかなが完成するたびに末尾の表記を調べる。「食べたいけど」が最後に正しくなっても、途中で「食べた池」と表示されれば失敗とする。一つの入力で何度崩れても1件と数える。「と思う」は「とおも」までを検査し、「そうかし」「みたかし」では地名を許容する。
 
 別に「そうかしら」「井の頭」「東京で花を買う」「思い出し」などを入力し、打鍵直後・高精度モデルの再評価後・Spaceの先頭候補を検査する。語尾の組み合わせは不具合を再現するために選んでいるため、一般文の精度は別途測定する。
+
+### 一般文で Apple だけが正解したケースの調査
+
+`python3 scripts/ime-comparison/live_losses.py --bundle "$app"` は保存した
+`apple-sentences-general.json` の全キー列と順序を照合する。Slime は高精度版に
+ローマ字を1打鍵ずつ送り、最後のキー直後の完全一致を比較する。Apple だけが正解した
+全件を別セッションでもう一度入力し、Space の第1候補、正解順位（0 は候補外）、
+文字列の差分の種類を `live-losses.tsv` に出力する。差分が複数箇所の文は
+`multiple` にまとめる。これは表示の分類であり、原因を断定するものではない。
+入力休止後の結果や補完は別に測定する。
+
+### 高精度版のライブ変換モデルを作る
+
+入力中の全文候補をローカルの文字列頻度で採点する。直前の表示は辞書検索や学習に
+渡さない。入力休止後の再評価には従来どおり GGUF を使う。追加モデルがない場合は
+従来の逐次変換を使う。通常のビルドでコーパスをダウンロードすることはない。
+
+1. 一般文の評価に使う UD Japanese GSD r2.18 の train、dev、test と、
+   `scripts/build-devset.sh` が展開する JWTD v2 の train を準備する。
+2. `live-model/sources.txt` に列挙した Parquet ファイルを同じディレクトリに置く。
+   データの利用条件は各配布元を確認する。モデルの同梱は任意で、生成物はリポジトリに含めない。
+3. Python 3.11 以降と DuckDB（検証版 2.0.1）、Rust 2024 で以下を実行する。
+   一時ファイルに約16 GiB、集計時に数 GiB のメモリを使うため、空き容量に余裕を持たせる。
+
+```sh
+s=scripts/ime-comparison
+export SLIME_LIVE_MODEL="$PWD/target/evaluation/SlimeNeuralModel.live"
+python3 "$s/build_live_model.py" "$PARQUET_DIR" "$SLIME_LIVE_MODEL"
+export SLIME_NEURAL_PROFILE=high-accuracy
+# SLIME_NEURAL_MODEL と SLIME_NEURAL_MODEL_LICENSE も従来どおり指定する
+bash scripts/build-macos.sh
+bash scripts/verify-macos-bundle.sh
+```
+
+集計前に一般文・開発用・検証用の正解文と完全一致する文と、正解文と36バイト
+以上の連続部分を共有する文を除外する。1〜5文字の出現回数を集計し、長い系列の
+低頻度項目を間引く。ファイルは8バイトの形式識別子と128 MiBの表からなる。
+各バケットには上位8件の照合用タグと対数頻度だけを格納する。利用者の履歴は使わない。

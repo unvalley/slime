@@ -1,0 +1,10 @@
+4751c14478e712fd637bd83c2cf3537b0e299ea5115e9a78ddededf42f34c29d https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00000-of-00015.parquet
+ccb1b97328fee31da6c62eb2d0de5cfaff6c9c27ba95c2a8706978aecd9028a7 https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00001-of-00015.parquet
+683f2ce3f5fa6c9b763c91c1d89ce9971a08eafa4f8f9bd8866e2a747e0c3fc8 https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00002-of-00015.parquet
+384387ad7efd966b410f45d8a3317977e53817f701e7e6fbf56eb8c15f481410 https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00003-of-00015.parquet
+16bfb8cfc7b53084fb0e76ebaf9e3ab8e82d775a045e7781f96494a2277e2dae https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00004-of-00015.parquet
+98fd014a7863168c5d23b8df3de874654bf1d858e5e67ffd003864ade5ae5723 https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00005-of-00015.parquet
+ea69e7a0ec68d5d3279a30820fb5bd496759daa32ec4f03146ff62a414ca5420 https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00006-of-00015.parquet
+b112e83cf73327ba2246fd9c31eb1af501e51bac8450d8420963e29132d9b04b https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.ja/train-00007-of-00015.parquet
+3b55125774d154c791155e4068cdf85b6907ad915972426309183ac392871ac7 https://huggingface.co/datasets/izumi-lab/cc100-ja-filter-ja-normal/resolve/main/data/train-00000-of-00028-f666fb61d10ea855.parquet
+eb53baed504294bba48c06beb72c7ff951e7d0b08a8c671f95695e0758d2eae4 https://huggingface.co/datasets/izumi-lab/cc100-ja-filter-ja-normal/resolve/main/data/train-00001-of-00028-49fbd19c64696909.parquet

@@ -1,0 +1,16 @@
+Optional Japanese live conversion model
+
+Quantized character sequence frequencies derived from public Japanese text.
+The input corpus is not included in the application.
+
+Wikipedia contributors, Japanese Wikipedia, 2023-11-01 snapshot
+https://huggingface.co/datasets/wikimedia/wikipedia
+https://ja.wikipedia.org/
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Japanese Wikipedia Typo Dataset v2, Kyoto University, train split
+https://nlp.ist.i.kyoto-u.ac.jp/nl-resource/JWTD/
+
+izumi-lab, filtered Japanese CC-100
+https://huggingface.co/datasets/izumi-lab/cc100-ja-filter-ja-normal
+https://data.statmt.org/cc-100/

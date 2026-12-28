@@ -17,6 +17,14 @@ test "$(< "$bundle_dir/Contents/PkgInfo")" = "APPL????"
 plutil -lint "$bundle_dir/Contents/Info.plist"
 codesign --verify --deep --strict "$bundle_dir"
 
+live_resource="$bundle_dir/Contents/Resources/SlimeNeuralModel.live"
+if [[ -n "${SLIME_LIVE_MODEL:-}" ]]; then
+  cmp "$SLIME_LIVE_MODEL" "$live_resource"
+  test -s "$bundle_dir/Contents/Resources/SlimeLiveModel-NOTICE.txt"
+else
+  test ! -e "$live_resource"
+fi
+
 neural_model="${SLIME_NEURAL_MODEL:-}"
 if [[ -n "$neural_model" ]]; then
   neural_profile="${SLIME_NEURAL_PROFILE:-balanced}"

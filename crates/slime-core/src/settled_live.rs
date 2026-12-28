@@ -137,7 +137,7 @@ impl SlimeEngine {
             && !self.edit.blocks_ranking()
             && self.transformed_surface.is_none()
             && matches!(self.romaji.pending(), "" | "nn")
-            && (9..=64).contains(&self.reading.chars().count())
+            && (9..=85).contains(&self.reading.chars().count())
             && !self.reading.contains(|c: char| c.is_ascii_alphabetic())
             && self.settled.as_ref().is_none_or(|prefix| {
                 self.reading
@@ -173,7 +173,10 @@ impl SlimeEngine {
         }
         let reading = self.resolved_reading();
         let before = self.tail_preedit();
-        if surface == reading || super::grammar::breaks_ending(&reading, &before, surface) {
+        if surface == reading
+            || super::grammar::breaks_ending(&reading, &before, surface)
+            || self.prefer_visible_sentence(&before, surface)
+        {
             return Vec::new();
         }
         self.live_generation = next_live_generation();

@@ -648,6 +648,7 @@ pub unsafe extern "C" fn slime_enable_neural_rescoring_with_profile(
                 let handle = unsafe { &mut *handle };
                 handle.neural_enabled = true;
                 handle.neural_profile = profile_parameters;
+                handle.engine.set_sentence_model(None);
             }
             status
         }
@@ -695,6 +696,9 @@ fn prepare_neural_service(model_path: &Path) -> u32 {
 }
 
 #[cfg(feature = "neural")]
+static SENTENCE_MODEL: OnceLock<slime_core::SentenceModel> = OnceLock::new();
+
+#[cfg(feature = "neural")]
 fn load_neural_service(model_path: &Path) {
     let Ok(rescorer) =
         slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024)
@@ -702,6 +706,14 @@ fn load_neural_service(model_path: &Path) {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
     };
+    let path = model_path.with_extension("live");
+    if std::fs::metadata(&path)
+        .is_ok_and(|m| m.is_file() && m.len() == slime_core::SentenceModel::SIZE as u64)
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Some(model) = slime_core::SentenceModel::load(bytes)
+    {
+        let _ = SENTENCE_MODEL.set(model);
+    }
     let service = NeuralService { rescorer };
     if !register_neural_exit_handler() {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
@@ -771,6 +783,10 @@ pub extern "C" fn slime_neural_rescoring_status() -> u32 {
 }
 
 fn process_event(handle: &mut SlimeHandle, event: InputEvent) -> Vec<SlimeAction> {
+    #[cfg(feature = "neural")]
+    if handle.neural_enabled && handle.neural_profile == NeuralProfileParameters::HIGH_ACCURACY {
+        handle.engine.set_sentence_model(SENTENCE_MODEL.get());
+    }
     let actions = handle.engine.handle(event);
     if !handle.neural_enabled {
         return actions;

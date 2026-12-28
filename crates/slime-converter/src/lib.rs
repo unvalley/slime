@@ -6,6 +6,7 @@ mod completion;
 mod continuations;
 mod pronunciation;
 mod ranking;
+mod sentence;
 mod symbol_candidates;
 
 pub use ranking::{CandidateRanker, CostOnlyRanker, DocumentContextRanker};

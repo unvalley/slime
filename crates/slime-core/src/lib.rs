@@ -20,7 +20,9 @@ mod domain_dictionaries;
 mod english_reverse;
 mod grammar;
 mod live_conversion;
+mod sentence_live;
 mod session_history;
+pub use sentence_live::SentenceModel;
 mod settled_live;
 mod text_transform;
 mod typo_correction;
@@ -2342,6 +2344,8 @@ pub struct SlimeEngine {
     live_preview: Option<LivePreview>,
     settled: Option<LiveStablePrefix>,
     held_preview: Option<LiveStablePrefix>,
+    sentence_model: Option<&'static SentenceModel>,
+    sentence_preview: Option<sentence_live::SentencePreview>,
     live_preview_suppressed: bool,
     edit: SurfaceEdit,
     word_completions: WordCompletions,
@@ -2413,6 +2417,8 @@ impl SlimeEngine {
             live_preview: None,
             settled: None,
             held_preview: None,
+            sentence_model: None,
+            sentence_preview: None,
             live_preview_suppressed: false,
             edit: SurfaceEdit::default(),
             word_completions: WordCompletions::default(),
@@ -2547,6 +2553,7 @@ impl SlimeEngine {
     }
 
     pub fn set_preferences(&mut self, preferences: EnginePreferences) -> Vec<SlimeAction> {
+        self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
         self.live_generation = next_live_generation();
@@ -2590,6 +2597,7 @@ impl SlimeEngine {
     }
 
     pub fn reload_user_data(&mut self) -> Vec<SlimeAction> {
+        self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
         self.live_generation = next_live_generation();
@@ -2617,6 +2625,7 @@ impl SlimeEngine {
     /// Breaks the transient left-context chain after an external caret,
     /// document, or input-client boundary without deleting persisted history.
     pub fn reset_context(&mut self) {
+        self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
         self.live_generation = next_live_generation();
@@ -5301,8 +5310,12 @@ impl SlimeEngine {
             ];
         }
 
-        if (self.live_preview.is_some() || self.settled.is_some()) && !self.live_preview_suppressed
+        if (self.live_preview.is_some()
+            || self.settled.is_some()
+            || self.sentence_preview.is_some())
+            && !self.live_preview_suppressed
         {
+            self.sentence_preview = None;
             self.held_preview = None;
             self.settled = None;
             self.live_preview_suppressed = true;
@@ -5468,6 +5481,16 @@ impl SlimeEngine {
     }
 
     fn tail_preedit(&self) -> String {
+        if self.sentence_preview.is_some()
+            && self.settled.is_none()
+            && self.phase() == Phase::Composing
+            && self.transformed_surface.is_none()
+            && !self.live_preview_suppressed
+            && !self.completion_selected
+            && let Some(surface) = self.sentence_display()
+        {
+            return surface;
+        }
         let mut current = self.unsettled_preedit();
         if (self.held_preview.is_some() || self.settled.is_some())
             && self.phase() == Phase::Composing
@@ -5589,6 +5612,7 @@ impl SlimeEngine {
     }
 
     fn clear_composition(&mut self) {
+        self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
         self.romaji.clear();
@@ -5624,6 +5648,7 @@ impl SlimeEngine {
     fn refresh_composition_actions(&mut self) -> Vec<SlimeAction> {
         self.refresh_live_preview();
         self.resolve_literal_ending();
+        self.refresh_sentence();
         let preedit = self.preedit();
         let mut actions = if preedit.is_empty() {
             vec![SlimeAction::Clear]

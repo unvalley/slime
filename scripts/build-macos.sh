@@ -12,6 +12,7 @@ codesign_identity="${SLIME_CODESIGN_IDENTITY:-}"
 neural_model="${SLIME_NEURAL_MODEL:-}"
 neural_model_license="${SLIME_NEURAL_MODEL_LICENSE:-}"
 neural_profile="${SLIME_NEURAL_PROFILE:-}"
+live_model="${SLIME_LIVE_MODEL:-}"
 production_polar_organization_id="6a332eb2-129e-4a1b-92fe-8ec7777780df"
 production_polar_benefit_id="e014726e-23a8-4a99-a212-e44adc349c1e"
 production_polar_checkout_url="https://buy.polar.sh/polar_cl_asAsYJgLTkAhiius7JmEbgTIPRpEb4r4H8Unz2x9us2"
@@ -36,6 +37,14 @@ if [[ -z "$codesign_identity" ]]; then
   echo "No trusted code-signing identity found; building with an ad-hoc signature."
 else
   echo "Signing with: $codesign_identity"
+fi
+
+if [[ -n "$live_model" ]]; then
+  if [[ -z "$neural_model" || "$neural_profile" != high-accuracy || ! -f "$live_model" ]] ||
+      [[ "$(stat -f %z "$live_model")" != 134217736 || "$(head -c 8 "$live_model")" != SLIMEL01 ]]; then
+    echo "SLIME_LIVE_MODEL requires the high-accuracy neural profile and a valid sentence model" >&2
+    exit 1
+  fi
 fi
 
 neural_enabled=false
@@ -160,6 +169,10 @@ fi
 if [[ -n "$neural_model" ]]; then
   cp "$neural_model" "$resources_dir/SlimeNeuralModel.gguf"
   cp "$neural_model_license" "$resources_dir/SlimeNeuralModel-LICENSE.txt"
+  if [[ -n "$live_model" ]]; then
+    cp "$live_model" "$resources_dir/SlimeNeuralModel.live"
+    cp "$workspace_dir/scripts/ime-comparison/live-model/NOTICE.txt" "$resources_dir/SlimeLiveModel-NOTICE.txt"
+  fi
 fi
 swift "$workspace_dir/platforms/macos/GenerateIcon.swift" "$resources_dir/InputMethodIcon.tiff"
 for localization_dir in "$workspace_dir"/platforms/macos/Resources/*.lproj; do

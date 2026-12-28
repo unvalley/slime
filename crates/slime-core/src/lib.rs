@@ -9304,15 +9304,15 @@ fn conversion_has_fragmented_literal_leading_edge(conversion: &Conversion) -> bo
 }
 
 fn live_boundary_may_continue_word(preview: &LivePreview, resolved_reading: &str) -> bool {
-    // Particle-looking edges can still belong to a longer word: とこ may
-    // continue ところ, and でき may continue できない. Keep the boundary
-    // open without forcing either surface.
+    // Particle-looking edges can still belong to a longer word: と may
+    // continue とき or ところ, and で may continue できない. Keep the
+    // boundary open without forcing either surface.
     let Some(suffix) = resolved_reading.strip_prefix(&preview.reading) else {
         return false;
     };
     (preview.reading.ends_with('と')
         && preview.surface.ends_with('と')
-        && (suffix.starts_with('ら') || suffix.starts_with('こ')))
+        && (suffix.starts_with('ら') || suffix.starts_with('こ') || suffix.starts_with('き')))
         || (preview.reading.ends_with('や')
             && preview.surface.ends_with('や')
             && suffix.chars().count() == 1)
@@ -10783,6 +10783,38 @@ mod tests {
             engine.snapshot().preedit,
             "これ以降の続編を書くことを何度か依頼されるも、「ゴジラを殺すのがかわいそうだから"
         );
+    }
+
+    #[test]
+    fn live_conversion_keeps_toki_open_across_a_particle_looking_edge() {
+        for input in ["ははがいたときには", "hahagaitatokiniha"] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, "母がいたときには", "{input}");
+            let actions = engine.handle(InputEvent::Enter);
+            assert!(actions.contains(&SlimeAction::Commit("母がいたときには".to_owned())));
+        }
+    }
+
+    #[test]
+    fn live_conversion_preserves_to_before_words_starting_with_ki() {
+        for (input, expected) in [
+            ("ともだちときょうとへ", "友達と京都へ"),
+            ("かぞくときゃんぷ", "家族とキャンプ"),
+            ("ともだちときょうりょくする", "友達と協力する"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "{input}");
+        }
     }
 
     #[test]

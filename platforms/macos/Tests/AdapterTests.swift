@@ -690,6 +690,20 @@ enum AdapterTests {
         )
         _ = try conservativeLiveEngine.process(.enter)
 
+        for scalar in "hahagaitatokiniha".unicodeScalars {
+            let actions = try conservativeLiveEngine.process(.character(scalar))
+            livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+        }
+        try expect(
+            livePreedit == "母がいたときには",
+            "a temporal toki must not be sealed as the particle to followed by ki"
+        )
+        let temporalCommit = try conservativeLiveEngine.process(.enter)
+        try expect(
+            temporalCommit.filter { $0.type == "commit" }.map(\.text) == ["母がいたときには"],
+            "Enter should commit the temporal LIVE display unchanged"
+        )
+
         for scalar in "tashika".unicodeScalars {
             let actions = try conservativeLiveEngine.process(.character(scalar))
             livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text

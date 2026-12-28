@@ -34,3 +34,42 @@ python3 scripts/ime-comparison/keystrokes.py --baseline /path/to/previous/libsli
 `--baseline` を省くと現行版だけを測る。ローマ字表で1音を入力する綴りに `n` を加え、文頭と8種類の文脈で再生する。末尾が漢字になったケースは失敗とし、前後の表示をTSVに記録する。長い語と明示的なSpace変換は別のテストで確認する。
 
 処理時間は `daily` と `diagnostic` の合計99文を1回ウォームアップしたあと、4回ずつ交互に計測する。1キーごとにFFI呼び出しから応答のJSON読み取りとバッファ解放までを計り、マイクロ秒単位で中央値・95・99パーセンタイルと全サンプルを出力する。アプリ側の描画と遅延再評価は含まない。
+
+## 一般文の比較
+
+`scripts/build-balanced-devset.sh` が取得する UD Japanese GSD r2.18 の train を使う。原文と語の連結が一致し、読みが取得できる5〜50文字の日本語文を対象に、末尾の句点を除いてローマ字に変換する。数字や英字を含む文は対象外。読みは表記と UniDic の発音から復元するため、異読や長音の誤りが残る。正解は原文との完全一致で、表記の好みも点数に影響する。
+
+入力キーの重複を除いてハッシュ順に固定し、最初の400文を開発用の `dev`、続く2,000文を評価用の `general` にする。評価用はこの比較での調整から切り離す。既存の辞書やモデルの学習データとの重複は未検証。既存のテンプレート2,560文を使う `stress` は別に集計する。GSD のデータと Apple の出力は評価用キャッシュだけに置く。
+
+```sh
+bash scripts/build-balanced-devset.sh
+cargo build --release -p slime-ffi
+python3 scripts/ime-comparison/sentences.py general --capture-apple
+```
+
+Apple の採取中は一時アプリが前面に出てキーボードの入力先になる。長時間かかるため、Macを操作しない時間に実施する。別のアプリへ切り替えると中断し、完了済みの10文単位で次回の採取を再開する。設定やOSを変更したら前の `.partial` を退避し、改めて全件採取する。Apple側の学習状態と設定はそのまま使う。未確定文字が取得できない場合はその文を一度だけ再入力する。再試行後も確定済みの文字だけが返った場合は警告を出し、実際に表示された文字列を採点する。空欄なら中断する。
+
+同じ入力列で保存済みの Apple 実測と再比較できる。各方式で旧版だけが正解した例があれば、件数を出した後で失敗する。
+
+```sh
+python3 scripts/ime-comparison/sentences.py general --baseline /path/to/previous/libslime_ffi.dylib
+```
+
+高精度版は `--model` と、対応するニューラル機能付きライブラリを指定する。1文ずつ新しいエンジンで処理し、モデルの準備が完了してから測る。測定はこのMac内で完結する。入力直後のLIVEとSpaceでの再評価は別々に報告する。測定と集計を分離する場合は両版に同じ設定を使う。
+
+```sh
+python3 scripts/ime-comparison/sentences.py general --measure-only --output target/before --library "$BEFORE" --model "$MODEL"
+python3 scripts/ime-comparison/sentences.py general --measure-only --output target/after --library "$AFTER" --model "$MODEL"
+python3 scripts/ime-comparison/sentences.py general --baseline-measurements target/before/general-slime.tsv --measurements target/after/general-slime.tsv
+```
+
+## 補完と削除
+
+```sh
+python3 scripts/ime-comparison/completion.py --baseline /path/to/previous/libslime_ffi.dylib
+python3 scripts/ime-comparison/deletion.py
+```
+
+`completion.py` は GSD train の名詞・固有名詞から、読みが6文字以上ある語を抽出し、同じ読みと表記の組を一度ずつ評価する。末尾2文字を省き、辞書外の単語や候補なしも分母に含める。元の辞書内テストとは別に、上位1件・3件の改善と悪化をそれぞれ数える。どちらかで旧版の正解を落としたら失敗する。
+
+`deletion.py` は入力途中と入力後の表示から空になるまで Delete を繰り返し、毎回末尾の1文字だけが消え、意図しない確定がないことを確認する。結合文字の境界、削除後の追加入力、変換し直した結果の確定はRustテストで検証する。

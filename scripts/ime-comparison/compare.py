@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -19,7 +20,7 @@ class Buffer(c.Structure):
 
 
 class Slime:
-    def __init__(self, path):
+    def __init__(self, path, model=None):
         lib = c.CDLL(str(path.resolve()))
 
         def bind(name, result, *arguments):
@@ -35,6 +36,11 @@ class Slime:
         self.options = bind("set_options_v3", Buffer, p, b, b, b, u)
         self.process = bind("process", Buffer, p, u, u)
 
+        self.model = model
+        if model:
+            self.enable_model = bind("enable_neural_rescoring_with_profile", u, p, c.c_char_p, c.c_size_t, u)
+            self.model_status = bind("neural_rescoring_status", u)
+
     def read(self, buf):
         try:
             response = json.loads(c.string_at(buf.data, buf.length))
@@ -49,6 +55,15 @@ class Slime:
         if not handle:
             raise RuntimeError("Could not initialize Slime")
         try:
+            if self.model:
+                path = str(self.model.resolve()).encode()
+                if self.enable_model(handle, path, len(path), 1) != 0:
+                    raise RuntimeError("High-accuracy model unavailable")
+                start = time.monotonic()
+                while self.model_status() == 10 and time.monotonic() - start < 180:
+                    time.sleep(0.05)
+                if self.model_status() != 0:
+                    raise RuntimeError("High-accuracy model failed to load")
             self.read(self.options(handle, True, True, False, 7))
             for key in keys:
                 actions = self.read(self.process(handle, 0, ord(key)))
@@ -63,6 +78,10 @@ class Slime:
 
 
 def capture(inputs, dest):
+    checkpoint = dest.with_suffix(".partial")
+    rows = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
+    if [r[:2] for r in rows] != inputs[:len(rows)]:
+        raise ValueError(f"Stale checkpoint: {checkpoint}")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         app = folder / "SlimeBench.app"
@@ -82,7 +101,7 @@ def capture(inputs, dest):
             return next(line.split(": ", 1)[1] for line in lines if "source id: " in line)
 
         raw = folder / "input.json"
-        raw.write_text(json.dumps(inputs))
+        raw.write_text(json.dumps(inputs[len(rows):]))
         output = folder / "apple.json"
         prior = current()
         try:
@@ -93,7 +112,16 @@ def capture(inputs, dest):
                 subprocess.run([register, app, "com.unvalley.SlimeComparison", "--select-id", prior], check=True)
         if not output.exists():
             raise RuntimeError((folder / "error.log").read_text())
-        dest.write_bytes(output.read_bytes())
+        for line in (folder / "error.log").read_text().splitlines():
+            if line.startswith("No marked text"):
+                print(f"{line} (batch starts after {len(rows)} cases)")
+        rows.extend(json.loads(output.read_text()))
+        staged = checkpoint.with_suffix(".partial.tmp")
+        staged.write_text(json.dumps(rows, ensure_ascii=False))
+        staged.replace(checkpoint)
+        if [r[:2] for r in rows] != inputs:
+            raise RuntimeError(f"Stopped after {len(rows)} rows. " + (folder / "error.log").read_text())
+        checkpoint.replace(dest)
 
 
 def completion_test(engine, path):

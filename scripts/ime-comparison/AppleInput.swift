@@ -4,11 +4,20 @@ import AppKit
 import Carbon
 
 let app = NSApplication.shared
+let activity = ProcessInfo.processInfo.beginActivity(
+    options: .userInitiatedAllowingIdleSystemSleep, reason: "Local IME comparison"
+)
 let window = NSWindow(
     contentRect: NSRect(x: -10000, y: -10000, width: 500, height: 60),
     styleMask: .titled, backing: .buffered, defer: false
 )
 let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 60))
+view.isRichText = false
+view.isContinuousSpellCheckingEnabled = false
+view.isAutomaticTextReplacementEnabled = false
+view.isAutomaticSpellingCorrectionEnabled = false
+view.isAutomaticTextCompletionEnabled = false
+view.allowsUndo = false
 window.contentView = view
 let context = view.inputContext!
 let apple = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
@@ -51,6 +60,7 @@ func typeKeys(_ keys: String) throws {
     view.string = ""
     view.setSelectedRange(NSRange(location: 0, length: 0))
     for key in keys { try send(key) }
+    if !view.hasMarkedText() { settle(0.12) }
     guard view.hasMarkedText() else { throw ProbeError.noComposition }
 }
 
@@ -58,20 +68,40 @@ func capture() throws {
     let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
     let inputs = try JSONDecoder().decode([[String]].self, from: data)
     var rows: [[String]] = []
+    let start = Date()
     for input in inputs {
-        try typeKeys(input[0])
-        let live = view.string
-        try send(" ")
-        let space = view.string
-        var tab = ""
-        if !input[1].isEmpty {
-            try typeKeys(input[1])
-            settle(0.15)
-            let initial = view.string
-            try send("\t")
-            if view.string != initial { tab = view.string }
+        try autoreleasepool {
+            do {
+                try typeKeys(input[0])
+            } catch ProbeError.noComposition {
+                // A busy input server can briefly stop returning marked text.
+                // Retry the whole row once, never just the last key.
+                settle(0.5)
+                do {
+                    try typeKeys(input[0])
+                } catch ProbeError.noComposition {
+                    guard !view.string.isEmpty, input[1].isEmpty else { throw ProbeError.noComposition }
+                    FileHandle.standardError.write(Data("No marked text at row \(rows.count + 1) after retry\n".utf8))
+                }
+            }
+            let live = view.string
+            try send(" ")
+            let space = view.string
+            var tab = ""
+            if !input[1].isEmpty {
+                try typeKeys(input[1])
+                settle(0.15)
+                let initial = view.string
+                try send("\t")
+                if view.string != initial { tab = view.string }
+            }
+            rows.append([input[0], input[1], live, space, tab])
         }
-        rows.append([input[0], input[1], live, space, tab])
+        if rows.count.isMultiple(of: 10) {
+            FileHandle.standardError.write(Data("Captured \(rows.count) in \(Date().timeIntervalSince(start)) s\n".utf8))
+            try JSONEncoder().encode(rows).write(to: URL(fileURLWithPath: CommandLine.arguments[2]), options: .atomic)
+        }
+        settle(0.003)
     }
     try JSONEncoder().encode(rows).write(to: URL(fileURLWithPath: CommandLine.arguments[2]), options: .atomic)
 }
@@ -85,6 +115,7 @@ func finish(_ error: Error? = nil) {
     }
     if let error { FileHandle.standardError.write(Data("Apple IME probe failed: \(error)\n".utf8)) }
     window.orderOut(nil)
+    ProcessInfo.processInfo.endActivity(activity)
     app.terminate(nil)
 }
 

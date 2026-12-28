@@ -1103,6 +1103,79 @@ fn shared_predicate_has_local_support(
         && changed_segment_has_local_continuity_margin(dictionary, best, prefix.chars().count())
 }
 
+/// Look at the last word independently of the length of the sentence.
+/// Connection costs can make two short fragments look like a strong
+/// winner (確かめる + 日 + 強) even when the local reading is ambiguous.
+fn fragment_preview(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    other: Option<&Conversion>,
+    display: DisplaySurfaces<'_>,
+) -> Option<String> {
+    let other = other?;
+    let [.., left, last] = best.segments.as_slice() else {
+        return None;
+    };
+    if !last.surface.starts_with(is_kanji)
+        || last.surface.chars().count() != 1
+        || last.reading.chars().count() > 2
+        || other.cost.saturating_sub(best.cost) >= MINIMUM_SINGLE_IDEOGRAPH_COST_MARGIN
+        || contains_decimal_digit(&best.surface)
+    {
+        return None;
+    }
+    let stem = best.surface.strip_suffix(&last.surface)?;
+    // Wait for a second kana or particle before turning a single kana
+    // after a verb into an ideograph (確かめるひ → 確かめる日が).
+    if last.reading.chars().count() == 1
+        && left
+            .surface
+            .ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る'])
+        && (left.surface.contains(is_kanji) || left.surface == "する")
+        && display.previous == Some(stem)
+    {
+        return Some(crate::joined_live_surface(stem, &last.reading));
+    }
+
+    // A dictionary entry may include a literal lead-in (その日).
+    // Include only its final kanji in the local check.
+    let lead = left.surface.strip_suffix(is_kanji)?;
+    let first = left.reading.strip_prefix(lead)?;
+    if !lead.chars().all(crate::is_hiragana) || !(1..=2).contains(&first.chars().count()) {
+        return None;
+    }
+    let prefix = stem.strip_suffix(is_kanji)?;
+    let surface = best.surface.strip_prefix(prefix)?;
+    let before_last = reading.strip_suffix(&last.reading)?;
+    let tail = &reading[before_last.strip_suffix(first)?.len()..];
+    if dictionary.has_exact_entry(tail, surface) || locally_supported(dictionary, tail, surface) {
+        return None;
+    }
+
+    // Never invent a new spelling to the left of a weak tail.
+    let previous = display.previous.or(display.stable).unwrap_or(reading);
+    if previous.starts_with(stem) {
+        return Some(crate::joined_live_surface(stem, &last.reading));
+    }
+    if previous.starts_with(prefix) {
+        return Some(crate::joined_live_surface(prefix, tail));
+    }
+    // If even the verb was still literal, wait for the next key to
+    // resolve both words. Never discard an unrelated converted prefix.
+    reading.starts_with(previous).then(|| reading.to_owned())
+}
+
+fn locally_supported(dictionary: &Dictionary, reading: &str, surface: &str) -> bool {
+    let local = dictionary.convert_n_best(reading, INITIAL_PATH_LIMIT);
+    local.first().is_some_and(|winner| {
+        winner.surface == surface
+            && local.get(1).is_none_or(|next| {
+                next.cost.saturating_sub(winner.cost) >= MINIMUM_CONTINUITY_LOCAL_COST_MARGIN
+            })
+    })
+}
+
 fn decide_ranked_surface(
     dictionary: &Dictionary,
     reading: &str,
@@ -1200,6 +1273,9 @@ fn decide_ranked_surface(
         // previous display. Its aligned portion is checked against the
         // actual previous reading and surface by the caller.
         return ambiguous(best, display.previous.or(display.stable));
+    }
+    if let Some(surface) = fragment_preview(dictionary, reading, best, runner_up, display) {
+        return Decision::ProtectedLiteral(surface);
     }
     if defer_fragile_exact_words
         && display.stable.is_none()

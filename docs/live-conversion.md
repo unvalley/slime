@@ -134,6 +134,7 @@ cargo bench -q -p slime-core --bench engine
 just evaluate-live-transitions crates/slime-tools/testdata/live_romaji_prefix.json
 just evaluate-live-transitions crates/slime-tools/testdata/live_daily_romaji.json --json
 just evaluate-live-transitions crates/slime-tools/testdata/live_daily_kana.json --json
+just evaluate-live-transitions crates/slime-tools/testdata/live_fragmented_tail.json --failures 40 --json
 ```
 
 `evaluate-live-transitions`は入力を1キーずつ再生し、表示済みの文字が後から書き換わった量
@@ -187,3 +188,24 @@ release版で計測した。日常文は調整にも使った。表の「かな�
 消えた入力は60件から0件になった。この組み合わせは日常文と一部重なるため表には加算していない。
 数字の出現を集計する `numeric_injection_steps` は正しい月の表記も数える。
 日常文ではローマ字で2から8、かなで17から41に増えた。AJIMEEでは100から101に増えた。
+
+### 未完成の語を漢字2文字に分割する誤変換
+
+`d6f2b79` では「たしかめるひつよ」の1位は「確かめる＋日＋強」（コスト16384）、
+2位は「確かめる＋ひつ＋よ」（17343）だった。語のつながりを含めた差は959で、
+通常の表示基準500を超えていた。「ひつよ」だけなら「筆よ」と「日強」の差は20だった。
+従来の短い断片に対する判定は全文を対象にしていたため、前に「確かめる」があると効かなかった。
+
+通常の保留処理を通過した候補にも、末尾だけを調べる判定を加えた。
+候補の差が2000未満で、末尾が各1〜2かなの漢字2文字に分かれている場合は、
+その組み合わせが辞書に1語として存在するか、末尾だけの上位2経路で同じ表記が
+1000以上の差で勝つかを調べる。裏付けが弱ければ表示済みの部分を残し、未完成の部分を
+かなで表示する。動詞の直後の1かなも、候補が競合している間は変換を待つ。
+「確かめるひ → 確かめるひつ → 確かめるひつよ → 確かめる必要」と進み、
+「確かめる日」は「ひ」の後にSpaceを押すか、「が」などを続けると表示できる。
+
+`live_fragmented_tail.json` は「必要がある」を異なる前置きと入力方式で再生する診断用40例。
+途中に「日強」が出た入力は36件から0件、書き換えた漢字・カタカナは127文字から27文字に減った。
+最終一致は38件のまま。「かく」「いく」で始まる2例は期待表記と一致しない。
+既存のローマ字59件、かな40件、診断84件、JWTD dev 400件、AJIMEE 200件では最終表示を維持した。
+JWTD devのrollback文字数は5746文字（47文字減）、AJIMEEは2789文字（38文字増）だった。

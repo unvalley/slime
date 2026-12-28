@@ -10609,6 +10609,82 @@ mod tests {
     }
 
     #[test]
+    fn live_conversion_waits_for_the_complete_word_after_a_verb() {
+        for (stem, first, second, third, last, rest) in [
+            ("たしかめる", "ひ", "つ", "よ", "う", "がある"),
+            ("tashikameru", "hi", "tsu", "yo", "u", "gaaru"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, stem);
+            for (keys, expected) in [
+                (first, "確かめるひ"),
+                (second, "確かめるひつ"),
+                (third, "確かめるひつよ"),
+                (last, "確かめる必要"),
+                (rest, "確かめる必要がある"),
+            ] {
+                type_text(&mut engine, keys);
+                assert_eq!(engine.snapshot().preedit, expected, "{stem} {keys}");
+            }
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit("確かめる必要がある".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn live_fragment_checks_are_local_to_the_incomplete_tail() {
+        for (keys, forbidden, expected) in [
+            ("かくにんするひつようがある", "日強", "確認する必要がある"),
+            ("なおすひつようがある", "日強", "直す必要がある"),
+            ("そのひつようがある", "日強", "その必要がある"),
+            (
+                "もういちどたしかめるひつようがある",
+                "日強",
+                "もう一度確かめる必要がある",
+            ),
+            ("しらべるけいけん", "径家", "調べる経験"),
+        ] {
+            let mut engine = live_test_engine();
+            for c in keys.chars() {
+                engine.handle(InputEvent::Character(c));
+                let shown = engine.snapshot().preedit;
+                assert!(!shown.contains(forbidden), "{keys}: {shown}");
+            }
+            assert_eq!(engine.snapshot().preedit, expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_tail_is_reversible_and_never_blocks_explicit_conversion() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "たしかめるひつよう");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "確かめるひつよ");
+        engine.handle(InputEvent::Backspace);
+        engine.handle(InputEvent::Backspace);
+        type_text(&mut engine, "がきまった");
+        assert_eq!(engine.snapshot().preedit, "確かめる日が決まった");
+
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "たしかめるひ");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "確かめる日");
+        for (keys, expected) in [
+            ("つよいひざし", "強い日差し"),
+            ("まいにちつよくなる", "毎日強くなる"),
+            ("みるひと", "見る人"),
+            ("そのひつよいかぜ", "その日強い風"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().preedit, expected, "{keys}");
+        }
+    }
+
+    #[test]
     fn live_conversion_preserves_context_for_predicates_and_polite_phrases() {
         for (input, expected) in [
             ("kaishaniikimasu", "会社に行きます"),

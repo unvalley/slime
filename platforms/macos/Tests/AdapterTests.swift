@@ -721,6 +721,7 @@ enum AdapterTests {
         )
 
         for (input, expected) in [
+            ("tashikameruhitsuyougaaru", "確かめる必要がある"),
             ("kaiginoshiryouwotsukurimasu", "会議の資料を作ります"),
             ("gogatsunorenkyuu", "5月の連休"),
             ("nihongononyuuryokuhouhou", "日本語の入力方法"),
@@ -729,7 +730,9 @@ enum AdapterTests {
                 let actions = try conservativeLiveEngine.process(.character(scalar))
                 livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
                 try expect(
-                    livePreedit?.contains("語がつ") != true && livePreedit != "日本語のにゅうりょくほ",
+                    livePreedit?.contains("語がつ") != true
+                        && livePreedit?.contains("日強") != true
+                        && livePreedit != "日本語のにゅうりょくほ",
                     "an unfinished suffix should keep the displayed word"
                 )
             }

@@ -1379,6 +1379,28 @@ fn incomplete_adverb(dictionary: &Dictionary, reading: &str, best: &Conversion) 
         && dictionary.has_competing_adverb(reading, head)
 }
 
+// A clause ending confirms its structure, but says little about the
+// orthography of a short inflected stem. Keep the normal continuity
+// fallback if the only difference is whether to write that stem in kana.
+fn short_kana_variant(best: &Conversion, other: &Conversion) -> bool {
+    if best.segments.len() != other.segments.len() {
+        return false;
+    }
+    let mut differences = best
+        .segments
+        .iter()
+        .zip(&other.segments)
+        .filter(|(a, b)| a.surface != b.surface);
+    let Some((word, kana)) = differences.next() else {
+        return false;
+    };
+    word.reading == kana.reading
+        && kana.surface == kana.reading
+        && word.reading.chars().count() <= 2
+        && word.surface.contains(is_kanji)
+        && differences.next().is_none()
+}
+
 /// Close homophones should stay open to later reranking. Once a whole
 /// predicate is present, keeping an entire clause in kana loses the
 /// high-confidence portion shared by both paths.
@@ -1419,7 +1441,9 @@ fn complete_clause(best: &Conversion, other: &Conversion) -> bool {
     ]
     .iter()
     .any(|end| best.surface.ends_with(end));
-    completed && (gap >= 250 || best.segments.last() == other.segments.last())
+    completed
+        && (gap >= 250 || best.segments.last() == other.segments.last())
+        && !short_kana_variant(best, other)
 }
 
 // A frequent compound may be followed by another word. If the only
@@ -1456,6 +1480,8 @@ fn mixed_prefix_extension(ranked: &[Conversion], previous: &str) -> Option<Strin
         };
         (lead.surface == previous
             && lead.cost <= 3800
+            && !is_bunsetsu_particle(&last.reading)
+            && last.reading.starts_with(crate::is_hiragana)
             && last.reading.chars().count() == 1
             && (last.surface == last.reading || last.surface.starts_with(is_kanji)))
         .then(|| crate::joined_live_surface(previous, &last.reading))

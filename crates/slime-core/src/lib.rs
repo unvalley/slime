@@ -13051,6 +13051,18 @@ mod tests {
     }
 
     #[test]
+    fn mixed_stems_can_still_end_at_a_particle_before_punctuation() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "tashikani,");
+        assert_eq!(engine.snapshot().preedit, "確かに、");
+        for key in "nihonngo".chars() {
+            engine.handle(InputEvent::Character(key));
+            assert!(engine.snapshot().preedit.starts_with("確かに、"));
+        }
+        assert_eq!(engine.snapshot().preedit, "確かに、日本語");
+    }
+
+    #[test]
     fn close_spellings_on_the_left_do_not_override_fragment_protection() {
         for keys in [
             "あとでぱそこんのせっていをたしかめるひつよう",

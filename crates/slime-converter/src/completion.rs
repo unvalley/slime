@@ -83,3 +83,47 @@ pub(crate) fn secondary(pos: u16, surface: &str, cost: i32) -> bool {
         || cost > 7000
         || (cost > 5500 && surface.chars().count() < 4)
 }
+
+// Tab may offer longer or less common words without using them as evidence
+// for the spelling of an unfinished LIVE conversion.
+pub(crate) const MAX_SUFFIX: usize = 5;
+
+pub(crate) fn extra(pos: u16, surface: &str, cost: i32, prefix: usize, remaining: usize) -> bool {
+    if prefix < 3 || remaining > MAX_SUFFIX || cost > 8500 {
+        return false;
+    }
+    let common_noun = matches!(pos, 1841 | 1851 | 1929 | 1931);
+    let place = matches!(pos, 1924..=1928);
+    if !(common_noun || place || matches!(pos, 1920..=1923)) {
+        return false;
+    }
+    let loanword = surface.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+    let length = surface.chars().count();
+    if prefix == 3 {
+        if remaining > 3 || cost > 6000 || !(common_noun || place || pos == 1920) {
+            return false;
+        }
+        if loanword {
+            return length >= 4;
+        }
+        if !common_noun && cost > 4000 {
+            return false;
+        }
+    }
+    if remaining > 3 && (cost > 7000 || !(common_noun || loanword) || length < 4) {
+        return false;
+    }
+    if loanword {
+        return length >= 4;
+    }
+    if matches!(pos, 1921..=1923) {
+        return false;
+    }
+    let ideographs = surface.chars().filter(|c| matches!(c, '一'..='鿿')).count();
+    let mixed_noun = common_noun && ideographs == 1 && length >= 3 && cost <= 6000;
+    (ideographs >= 2 || mixed_noun)
+        && (common_noun || (place && cost <= 6500) || length >= 3)
+        && surface
+            .chars()
+            .all(|c| matches!(c, '一'..='鿿' | '々' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー'))
+}

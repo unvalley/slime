@@ -118,6 +118,7 @@ impl CompactDictionary {
     pub(crate) fn visit_completions(
         &self,
         prefix: &str,
+        max_remaining: usize,
         mut visit: impl FnMut(&str, CompactEntry),
     ) {
         use fst::{IntoStreamer, Streamer};
@@ -136,7 +137,7 @@ impl CompactDictionary {
                 break;
             }
             let reading = std::str::from_utf8(key).expect("bundled reading");
-            if reading.len() <= prefix.len() + 3 * 'あ'.len_utf8() {
+            if reading.len() <= prefix.len() + max_remaining * 'あ'.len_utf8() {
                 for_each_entry_at(offset.value(), &mut |entry| visit(reading, entry));
             }
         }

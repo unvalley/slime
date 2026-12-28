@@ -2643,7 +2643,7 @@ impl Dictionary {
             return false;
         };
         let mut found = false;
-        dict.visit_completions(prefix, |_, entry| {
+        dict.visit_completions(prefix, 3, |_, entry| {
             found |= entry.left_id == 12
                 && completion::eligible(entry.left_id, entry.surface, entry.word_cost, false)
                 && !entry.surface.starts_with(head);
@@ -2656,6 +2656,16 @@ impl Dictionary {
     /// checking pending romaji and recording explicit selection.
     #[must_use]
     pub fn word_completions(&self, prefix: &str) -> Vec<DictionaryEntry> {
+        self.collect_completions(prefix, false)
+    }
+
+    /// Explicit Tab suggestions can include lower-confidence continuations.
+    #[must_use]
+    pub fn tab_completions(&self, prefix: &str) -> Vec<DictionaryEntry> {
+        self.collect_completions(prefix, true)
+    }
+
+    fn collect_completions(&self, prefix: &str, tab: bool) -> Vec<DictionaryEntry> {
         let Some(dict) = self.bundled else {
             return Vec::new();
         };
@@ -2664,18 +2674,38 @@ impl Dictionary {
             return Vec::new();
         }
         let mut matches = Vec::new();
-        dict.visit_completions(prefix, |reading, entry| {
-            if completion::eligible(entry.left_id, entry.surface, entry.word_cost, length == 3) {
-                matches.push(DictionaryEntry::with_pos(
-                    reading,
-                    entry.surface,
+        let mut extra = Vec::new();
+        let limit = if tab { completion::MAX_SUFFIX } else { 3 };
+        dict.visit_completions(prefix, limit, |reading, entry| {
+            let remaining = reading[prefix.len()..].chars().count();
+            let destination = if remaining <= 3
+                && completion::eligible(entry.left_id, entry.surface, entry.word_cost, length == 3)
+            {
+                &mut matches
+            } else if tab
+                && completion::extra(
                     entry.left_id,
-                    entry.right_id,
+                    entry.surface,
                     entry.word_cost,
-                ));
-            }
+                    length,
+                    remaining,
+                )
+            {
+                &mut extra
+            } else {
+                return;
+            };
+            destination.push(DictionaryEntry::with_pos(
+                reading,
+                entry.surface,
+                entry.left_id,
+                entry.right_id,
+                entry.word_cost,
+            ));
         });
         matches.sort_unstable_by(|a, b| completion_priority(a).cmp(&completion_priority(b)));
+        extra.sort_unstable_by(|a, b| completion_priority(a).cmp(&completion_priority(b)));
+        matches.extend(extra);
         matches
     }
 
@@ -2689,6 +2719,23 @@ impl Dictionary {
         let mut found = false;
         self.for_each_exact(reading, |entry| {
             found |= entry.surface == surface;
+        });
+        found
+    }
+
+    /// A short prefix may already be a high-frequency word in its own
+    /// right, including kana-only function words such as そんな.
+    #[must_use]
+    pub fn is_common_completion_base(&self, reading: &str, surface: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |entry| {
+            // Conjugation fragments can coincide with unfinished words
+            // such as しょっ or めっせ. Only protect frequent nouns and
+            // high-confidence standalone kana spellings.
+            found |= entry.surface == surface
+                && ((surface == reading && entry.word_cost <= 1000)
+                    || (matches!(entry.left_id, 1841 | 1851 | 1902 | 1913 | 1929 | 1931)
+                        && entry.word_cost <= 4000));
         });
         found
     }

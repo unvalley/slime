@@ -47,29 +47,23 @@ fn main() {
     let mut suggestion_prefixes = BTreeSet::new();
     for (reading, entries) in &by_reading {
         for entry in entries {
-            if completion::eligible(
-                entry.left_id,
-                &entry.surface,
-                i32::from(entry.word_cost),
-                false,
-            ) {
-                suggestion_prefixes.extend(
-                    reading
-                        .char_indices()
-                        .rev()
-                        .take(3)
-                        .filter(|(end, _)| {
-                            *end > 3 * 'あ'.len_utf8()
-                                || (*end == 3 * 'あ'.len_utf8()
-                                    && completion::eligible(
-                                        entry.left_id,
-                                        &entry.surface,
-                                        i32::from(entry.word_cost),
-                                        true,
-                                    ))
-                        })
-                        .map(|(end, _)| &reading[..end]),
-                );
+            let cost = i32::from(entry.word_cost);
+            for (n, (end, _)) in reading
+                .char_indices()
+                .rev()
+                .take(completion::MAX_SUFFIX)
+                .enumerate()
+            {
+                let prefix = &reading[..end];
+                let len = prefix.chars().count();
+                if len < 3 {
+                    break;
+                }
+                if (n < 3 && completion::eligible(entry.left_id, &entry.surface, cost, len == 3))
+                    || completion::extra(entry.left_id, &entry.surface, cost, len, n + 1)
+                {
+                    suggestion_prefixes.insert(prefix);
+                }
             }
             prefixes.extend(completion::word_prefixes(
                 reading,

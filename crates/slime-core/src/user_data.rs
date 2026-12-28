@@ -456,6 +456,18 @@ impl UserData {
 
     #[must_use]
     pub fn completion_surfaces(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.matching_completions(prefix, limit, |_| true)
+    }
+
+    pub(crate) fn matching_completions(
+        &self,
+        prefix: &str,
+        limit: usize,
+        matches: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        if self.history.is_empty() || limit == 0 {
+            return Vec::new();
+        }
         let prefix_length = prefix.chars().count();
         let mut entries: Vec<_> = self
             .history
@@ -466,6 +478,7 @@ impl UserData {
                     && entry.reading.starts_with(prefix)
                     && entry.reading.chars().count().saturating_sub(prefix_length)
                         >= MIN_COMPLETION_REMAINING_CHARS
+                    && matches(&entry.reading[prefix.len()..])
                     && is_useful_history(&entry.reading, &entry.surface)
             })
             .collect();

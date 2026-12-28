@@ -2218,15 +2218,40 @@ pub struct Snapshot {
 }
 
 /// The next consonant narrows suggestions without changing the kana
-/// reading. Retain one positive bundled lookup per composition. Never
-/// retain history, user text, or a filtered list of pending matches.
+/// reading. Cache one positive lookup and the last visible particle for
+/// this composition only. Recheck history and pending input on every key.
 #[derive(Clone, Debug, Default)]
 struct WordCompletions {
+    boundary: Option<LiveStablePrefix>,
     prefix_bytes: usize,
     entries: Vec<slime_converter::DictionaryEntry>,
 }
 
 impl WordCompletions {
+    // A suffix may be worth completing before the LIVE converter can
+    // seal a phrase. Only reuse a boundary actually displayed after a key.
+    fn observe_boundary(&mut self, reading: &str, preview: Option<&LivePreview>) {
+        let Some(preview) = preview else {
+            return;
+        };
+        if reading != preview.reading
+            || reading.chars().count() < 2
+            || !reading.ends_with(is_live_boundary_particle_character)
+            || reading.chars().next_back() != preview.surface.chars().next_back()
+            || !preview.surface.contains(is_live_converted_character)
+            || self
+                .boundary
+                .as_ref()
+                .is_some_and(|p| p.reading == reading && p.surface == preview.surface)
+        {
+            return;
+        }
+        self.boundary = Some(LiveStablePrefix {
+            reading: reading.to_owned(),
+            surface: preview.surface.clone(),
+        });
+    }
+
     fn lookup(
         &mut self,
         dictionary: &Dictionary,
@@ -2238,7 +2263,7 @@ impl WordCompletions {
                 .first()
                 .is_none_or(|e| !e.reading.starts_with(reading))
         {
-            let entries = dictionary.word_completions(reading);
+            let entries = dictionary.tab_completions(reading);
             if entries.is_empty() {
                 // An unsuccessful full reading can still have a cached
                 // suggestion after punctuation or a particle.
@@ -7039,7 +7064,7 @@ impl SlimeEngine {
     /// offset in the display is not a kana offset in the original reading.
     fn completion_boundary(&self, reading: &str) -> Option<(&str, usize)> {
         let preview = self.live_preview.as_ref()?;
-        if self.live_preview_suppressed || reading.len() < 6 * 'あ'.len_utf8() {
+        if self.live_preview_suppressed || reading.len() < 5 * 'あ'.len_utf8() {
             return None;
         }
         if let Some((index, ch)) = reading.rmatch_indices(is_live_fallback_boundary).next()
@@ -7051,6 +7076,12 @@ impl SlimeEngine {
         {
             return Some((&preview.surface[..end + ch.len()], index + ch.len()));
         }
+        let valid = |p: &&LiveStablePrefix| {
+            live_prefix_ends_particle(p)
+                && reading.starts_with(&p.reading)
+                && preview.surface.starts_with(&p.surface)
+                && reading.len() >= p.reading.len() + 3 * 'あ'.len_utf8()
+        };
         [
             preview.stable_prefix.as_ref(),
             preview.pending_prefix.as_ref(),
@@ -7058,13 +7089,11 @@ impl SlimeEngine {
         ]
         .into_iter()
         .flatten()
-        .filter(|p| {
-            live_prefix_ends_particle(p)
-                && reading.starts_with(&p.reading)
-                && preview.surface.starts_with(&p.surface)
-                && reading.len() >= p.reading.len() + 3 * 'あ'.len_utf8()
-        })
+        .filter(valid)
         .max_by_key(|p| p.reading.len())
+        // A word may start with another particle (の + はいぶりっど).
+        // Never displace a boundary confirmed by the converter.
+        .or_else(|| self.word_completions.boundary.as_ref().filter(valid))
         .map(|p| (p.surface.as_str(), p.reading.len()))
     }
 
@@ -7079,30 +7108,53 @@ impl SlimeEngine {
         };
         let reading = &self.reading[reading_start..];
         let pending = self.romaji.pending();
+        let (lead, tail) = self
+            .live_preview
+            .as_ref()
+            .map_or(("", reading), |p| p.surface.split_at(lead_len));
+        let continuations =
+            (!pending.is_empty()).then(|| slime_romaji::kana_continuations(pending));
+        let matches_pending = |remaining: &str| {
+            pending.is_empty()
+                || (pending == "nn" && remaining.starts_with('ん'))
+                || continuations
+                    .clone()
+                    .is_some_and(|mut iter| iter.any(|kana| remaining.starts_with(kana)))
+        };
+        // A word learned separately can also complete a new phrase. Look
+        // up the suffix only after validating its reading and visible lead.
+        if !lead.is_empty() && reading.chars().nth(2).is_some() {
+            for surface in self
+                .user_data
+                .matching_completions(reading, 3, matches_pending)
+            {
+                push_unique(suggestions, joined_live_surface(lead, &surface));
+            }
+            if !suggestions.is_empty() {
+                return;
+            }
+        }
         let entries = self.word_completions.lookup(&self.dictionary, reading);
         if entries.is_empty() {
             return;
         }
-        let (lead, tail) = self
-            .live_preview
-            .as_ref()
-            .map_or(("", ""), |p| p.surface.split_at(lead_len));
-        let preserve_word = !lead.is_empty() && tail.ends_with(is_kanji_character);
-        let continuations =
-            (!pending.is_empty()).then(|| slime_romaji::kana_continuations(pending));
+        let preserve_word = !lead.is_empty()
+            && tail.ends_with(is_kanji_character)
+            && tail.chars().nth(1).is_some()
+            && self.dictionary.has_exact_entry(reading, tail);
+        // A loose three-kana match must not suggest replacing a complete
+        // common word (会議 → 開業). A new consonant gives more evidence.
+        let protect_short = pending.is_empty()
+            && reading.len() == 3 * 'あ'.len_utf8()
+            && !tail.is_empty()
+            && self.dictionary.is_common_completion_base(reading, tail);
         for entry in entries {
-            // Extend a converted word rather than swapping it for a
-            // different homophone (住所 → 重症).
-            if preserve_word && !entry.surface.starts_with(tail) {
+            if !entry.surface.starts_with(tail)
+                && (preserve_word || (protect_short && !entry.surface.starts_with('第')))
+            {
                 continue;
             }
-            let remaining = &entry.reading[reading.len()..];
-            let matches_pending = pending.is_empty()
-                || (pending == "nn" && remaining.starts_with('ん'))
-                || continuations
-                    .clone()
-                    .is_some_and(|mut iter| iter.any(|kana| remaining.starts_with(kana)));
-            if !matches_pending {
+            if !matches_pending(&entry.reading[reading.len()..]) {
                 continue;
             }
             push_unique(suggestions, joined_live_surface(lead, &entry.surface));
@@ -7125,6 +7177,10 @@ impl SlimeEngine {
             push_unique(&mut suggestions, surface);
         }
         if self.history_is_available() && self.reading.chars().count() >= 2 {
+            if !self.live_preview_suppressed {
+                self.word_completions
+                    .observe_boundary(&self.reading, self.live_preview.as_ref());
+            }
             if let Some((previous_reading, previous_surface)) =
                 self.session_history.previous_commit()
             {
@@ -7366,7 +7422,7 @@ impl SlimeEngine {
             // Never learn the typed prefix as a reading of a longer word.
             if let Some(entry) = self
                 .dictionary
-                .word_completions(prefix)
+                .tab_completions(prefix)
                 .iter()
                 .find(|entry| entry.surface == surface)
             {
@@ -7379,15 +7435,22 @@ impl SlimeEngine {
             // truncated prefix or an inferred reading of the whole phrase.
             if let Some((lead, offset)) = self.completion_boundary(prefix)
                 && let Some(tail) = surface.strip_prefix(lead)
-                && let Some(entry) = self
+            {
+                let suffix = &prefix[offset..];
+                if self.user_data.promote_completion(suffix, tail).is_some() {
+                    self.session_history.record_transient_surface(surface);
+                    return;
+                }
+                if let Some(entry) = self
                     .dictionary
-                    .word_completions(&prefix[offset..])
+                    .tab_completions(suffix)
                     .into_iter()
                     .find(|entry| entry.surface == tail)
-            {
-                self.user_data.record(&entry.reading, tail);
-                self.session_history.record_transient_surface(surface);
-                return;
+                {
+                    self.user_data.record(&entry.reading, tail);
+                    self.session_history.record_transient_surface(surface);
+                    return;
+                }
             }
             // English reverse matches have no history entry yet; learn the
             // mangled reading so plain history completion covers it next time.
@@ -11284,6 +11347,106 @@ mod tests {
                 .candidates
                 .iter()
                 .any(|s| s.contains("重症"))
+        );
+    }
+
+    #[test]
+    fn tab_completes_short_and_mixed_words_without_replacing_the_lead() {
+        for (keys, expected) in [
+            ("shiryouwokakuni", "資料を確認"),
+            ("kaiginosukeju", "会議のスケジュール"),
+            ("aidaniakachi", "間に赤ちゃん"),
+            ("suchi-runohaiburi", "スチールのハイブリッド"),
+            ("kattototori-tome", "カットとトリートメント"),
+            ("oriente", "オリエンテーション"),
+            ("しょっ", "ショッピング"),
+            ("ともだちがめっせ", "友達がメッセージ"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.phase, Phase::Composing);
+            assert_ne!(snapshot.preedit, expected);
+            assert_eq!(
+                snapshot.candidates.first().map(String::as_str),
+                Some(expected),
+                "{keys}"
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn loose_completions_respect_complete_short_words() {
+        for (keys, shown) in [
+            ("kaigi", "会議"),
+            ("kyou", "今日"),
+            ("sonnna", "そんな"),
+            ("そんな", "そんな"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.preedit, shown);
+            assert!(
+                snapshot.candidates.iter().all(|c| c.starts_with(shown)),
+                "{snapshot:?}"
+            );
+            if keys == "kaigi" {
+                assert_eq!(snapshot.candidates[0], "会議室");
+                type_text(&mut engine, "sh");
+                assert_eq!(engine.snapshot().candidates, ["会議室"]);
+            }
+        }
+    }
+
+    #[test]
+    fn established_word_completes_in_a_new_phrase_and_checks_pending_romaji() {
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            history_learning: true,
+            ..EnginePreferences::default()
+        });
+        for _ in 0..5 {
+            engine.user_data.record("よやくめいさい", "予約明細");
+        }
+        type_text(&mut engine, "kyounoyoyakum");
+        assert_eq!(engine.snapshot().candidates, ["今日の予約明細"]);
+        assert!(
+            engine
+                .handle(InputEvent::AcceptCandidate)
+                .contains(&SlimeAction::Commit("今日の予約明細".into()))
+        );
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("きょうのよやく"),
+            [] as [&str; 0]
+        );
+        assert!(engine.word_completions.boundary.is_none());
+        type_text(&mut engine, "ashitanoyoyaku");
+        assert_eq!(engine.snapshot().candidates, ["明日の予約明細"]);
+        type_text(&mut engine, "s");
+        assert!(
+            !engine
+                .snapshot()
+                .candidates
+                .iter()
+                .any(|s| s.ends_with("予約明細"))
         );
     }
 

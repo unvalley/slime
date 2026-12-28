@@ -5187,7 +5187,10 @@ impl SlimeEngine {
     // lets the next vowel, particle or word resolve the ambiguity normally.
     fn nasal_preview(&self, preview: &LivePreview) -> Option<String> {
         let reading = &preview.reading;
-        if !reading.ends_with('ん')
+        let extends_nasal = reading
+            .strip_suffix(is_hiragana)
+            .is_some_and(live_conversion::short_nasal);
+        if !(reading.ends_with('ん') || extends_nasal)
             || !preview.surface.contains(is_kanji_character)
             || self
                 .user_data
@@ -5200,6 +5203,20 @@ impl SlimeEngine {
         if live_conversion::short_nasal(reading)
             && (!self.romaji.pending().is_empty()
                 || self.session_history.previous_surface().is_none())
+        {
+            return Some(reading.clone());
+        }
+        // Once nn has resolved, a lone kana after a single kanji can
+        // still be the beginning of a compound (感け → 関係).
+        if extends_nasal
+            && let Some(last) = reading.chars().next_back()
+            && !is_live_boundary_particle_character(last)
+            && preview
+                .surface
+                .strip_suffix(last)
+                .is_some_and(|stem| stem.chars().count() == 1)
+            && self.dictionary.has_word_completion(reading)
+            && !self.dictionary.has_exact_entry(reading, &preview.surface)
         {
             return Some(reading.clone());
         }
@@ -5409,7 +5426,7 @@ impl SlimeEngine {
         };
         // Do not spend a lattice search on a provisional ん or turn
         // kan into 感 for a single frame. Keep the composer editable.
-        if ((matches!(pending, "n" | "nn") && live_conversion::short_nasal(&resolved))
+        if ((pending == "n" && live_conversion::short_nasal(&resolved))
             || (pending.is_empty()
                 && live_conversion::single_mora(&resolved)
                 && resolved.chars().nth(1).is_some()
@@ -10782,6 +10799,13 @@ mod tests {
         type_text(&mut engine, "n");
         engine.handle(InputEvent::Space);
         assert!(engine.snapshot().candidates.iter().any(|word| word == "感"));
+    }
+
+    #[test]
+    fn a_resolved_nasal_preserves_subsequent_particle_boundaries() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "nennnotamekonngetsunou");
+        assert!(engine.snapshot().preedit.ends_with("今月のう"));
     }
 
     #[test]

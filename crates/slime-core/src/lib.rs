@@ -7144,10 +7144,11 @@ impl SlimeEngine {
             && self.dictionary.has_exact_entry(reading, tail);
         // A loose three-kana match must not suggest replacing a complete
         // common word (会議 → 開業). A new consonant gives more evidence.
-        let protect_short = pending.is_empty()
-            && reading.len() == 3 * 'あ'.len_utf8()
-            && !tail.is_empty()
-            && self.dictionary.is_common_completion_base(reading, tail);
+        let short = pending.is_empty() && reading.len() == 3 * 'あ'.len_utf8();
+        let protect_short = short && self.dictionary.is_common_completion_base(reading, tail);
+        if short && !protect_short && !Dictionary::confident_short_completions(entries) {
+            return;
+        }
         for entry in entries {
             if !entry.surface.starts_with(tail)
                 && (preserve_word || (protect_short && !entry.surface.starts_with('第')))
@@ -11392,6 +11393,7 @@ mod tests {
             ("kyou", "今日"),
             ("sonnna", "そんな"),
             ("そんな", "そんな"),
+            ("しゅう", "しゅう"),
         ] {
             let mut engine = SlimeEngine::bundled();
             engine.set_preferences(EnginePreferences {

@@ -85,6 +85,10 @@ def main():
             prefix = reading[:-args.omit]
             writer.writerow([reading, expected, *("|".join(r[prefix]) for r in results.values())])
     print(args.suite, len(pairs), "distinct prefixes", len(prefixes))
+    for name, output in results.items():
+        offered = [w == options[0] for r, w in pairs if (options := output[r[:-args.omit]])]
+        precision = f"{sum(offered) / len(offered):.2%}" if offered else "n/a"
+        print(name, "shown", len(offered), "top1 when shown", precision)
     lost = set()
     for k in (1, 3):
         previous, current = ({(r, w) for r, w in pairs if w in output[r[:-args.omit]][:k]}

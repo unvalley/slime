@@ -2659,6 +2659,28 @@ impl Dictionary {
         self.collect_completions(prefix, false)
     }
 
+    /// The cost gap only applies to the broader Tab pool at three kana.
+    /// Several forms of one word (確認, 確認済み) are supporting evidence,
+    /// while close alternatives with unrelated stems call for more input.
+    #[must_use]
+    pub fn confident_short_completions(entries: &[DictionaryEntry]) -> bool {
+        let Some((first, rest)) = entries.split_first() else {
+            return false;
+        };
+        if completion::eligible(first.left_id, &first.surface, first.word_cost, true) {
+            return true;
+        }
+        if first.word_cost > 4200 && !is_full_katakana_surface(&first.surface) {
+            return false;
+        }
+        let threshold = completion_priority(first).1 + 1800;
+        rest.iter().all(|other| {
+            completion_priority(other).1 >= threshold
+                || other.surface.starts_with(first.surface.as_str())
+                || first.surface.starts_with(other.surface.as_str())
+        })
+    }
+
     /// Explicit Tab suggestions can include lower-confidence continuations.
     #[must_use]
     pub fn tab_completions(&self, prefix: &str) -> Vec<DictionaryEntry> {

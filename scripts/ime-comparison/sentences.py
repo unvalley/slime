@@ -54,9 +54,9 @@ def token_reading(surface, metadata):
     return ''.join(chr(ord(c)-96) if 'ァ' <= c <= 'ヶ' else c for c in value)
 
 
-def natural():
-    data = GSD.read_bytes()
-    if hashlib.sha256(data).hexdigest() != GSD_SHA:
+def natural(source=GSD, checksum=GSD_SHA):
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError('Unexpected GSD release')
     unique = {}
     for doc in data.decode().split('\n\n'):
@@ -80,9 +80,7 @@ def natural():
         unique.setdefault(keys, (keys, kana, text))
     # Split before looking at either system's results.
     items = sorted(unique.values(), key=lambda row: hashlib.sha256(row[0].encode()).digest())
-    if len(items) < 2400:
-        raise ValueError(f'Not enough sentences ({len(items)})')
-    return items[:2400]
+    return items
 
 
 def cases(suite):
@@ -90,7 +88,21 @@ def cases(suite):
         generate = runpy.run_path(str(ROOT / 'scripts/evaluate-live-stability.py'))['sentences']
         items = list(generate())
         return [(b['input'], a['input'], a['expected_output'][0]) for a, b in zip(items[::2], items[1::2])]
-    items = natural()
+    items = natural()[:2400]
+    if len(items) < 2400:
+        raise ValueError(f'Not enough sentences ({len(items)})')
+    if suite == 'validation':
+        # A separate check after investigating paired regressions in train.
+        seen = {row[0] for row in items}
+        held = {}
+        for split, checksum in [
+            ('dev', '18d266e29336ef619787a928d89d20f2e64188be70d5b37829e3aadc5bb6b841'),
+            ('test', '5f50ee6ed45c7ebda3787e593eaf5e9a225f25e53f6b4b32df778031862c843f'),
+        ]:
+            for row in natural(GSD.with_name(f'ja_gsd-ud-{split}.conllu'), checksum):
+                if row[0] not in seen:
+                    held.setdefault(row[0], row)
+        return list(held.values())
     return items[:400] if suite == 'dev' else items[400:]
 
 
@@ -130,8 +142,10 @@ def read_measurements(inputs, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('suite', choices=['dev', 'general', 'stress'])
-    parser.add_argument('--capture-apple', action='store_true')
+    parser.add_argument('suite', choices=['dev', 'general', 'validation', 'stress'])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--capture-apple', action='store_true')
+    mode.add_argument('--slime-only', action='store_true', help='Run a paired comparison without Apple')
     parser.add_argument('--measure-only', action='store_true')
     parser.add_argument('--measurements', type=Path)
     parser.add_argument('--baseline-measurements', type=Path)
@@ -142,6 +156,8 @@ def main():
     args = parser.parse_args()
     if args.baseline and args.baseline_measurements:
         parser.error('Provide only one baseline')
+    if args.slime_only and not (args.baseline or args.baseline_measurements):
+        parser.error('--slime-only requires a baseline')
     if args.measure_only and (args.capture_apple or args.measurements or args.baseline
                               or args.baseline_measurements):
         parser.error('--measure-only runs one Slime library, independently of Apple')
@@ -156,9 +172,10 @@ def main():
         return measure(inputs, Slime(args.library, args.model), args.output / f'{args.suite}-slime.tsv')
     if args.capture_apple:
         capture(request, cache)
-    apple = json.loads(cache.read_text())
-    if [r[:2] for r in apple] != request:
-        raise ValueError('Apple capture is stale or incomplete')
+    if not args.slime_only:
+        apple = json.loads(cache.read_text())
+        if [r[:2] for r in apple] != request:
+            raise ValueError('Apple capture is stale or incomplete')
     engines = {}
     for label, path, library in [('baseline', args.baseline_measurements, args.baseline),
                                  ('current', args.measurements, args.library)]:
@@ -168,8 +185,10 @@ def main():
             engine = Slime(library, args.model)
             engines[label] = [engine.replay(keys) for keys, _, _ in inputs]
     rows = []
-    for i, ((keys, reading, expected), (_, _, live, space, _)) in enumerate(zip(inputs, apple)):
-        row = dict(keys=keys, reading=reading, expected=expected, apple_live=live, apple_space=space)
+    for i, (keys, reading, expected) in enumerate(inputs):
+        row = dict(keys=keys, reading=reading, expected=expected)
+        if not args.slime_only:
+            row.update(apple_live=apple[i][2], apple_space=apple[i][3])
         for name, results in engines.items():
             row[name+'_live'], row[name+'_space'] = results[i]
         rows.append(row)

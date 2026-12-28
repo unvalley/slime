@@ -84,3 +84,11 @@ for suite in sentences words; do
   python3 scripts/evaluate-live-stability.py --suite "$suite" --evaluator "$AFTER_EVALUATOR" --output target/current --baseline target/previous
 done
 ```
+
+## 追加の検証データ
+
+`general` の回帰調査後は、別に取り置いた `validation` でも確認する。GSD の公式 dev と test に同じ抽出条件を適用し、既存の2,400文と同じ入力列および重複を除く。Appleの出力を使わない旧版との比較は次のように実行できる。
+
+```sh
+python3 scripts/ime-comparison/sentences.py validation --slime-only --baseline "$BEFORE" --library "$AFTER"
+```

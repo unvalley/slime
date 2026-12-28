@@ -720,6 +720,24 @@ enum AdapterTests {
             "Enter should retain the resolved LIVE text"
         )
 
+        for (keys, literal, continuation, expected) in [
+            ("kan", "かん", "ri", "管理"),
+            ("kin", "きん", "ngaku", "金額"),
+            ("kyounokan", "今日のかん", "ji", "今日の感じ"),
+        ] {
+            for scalar in keys.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == literal, "premature nasal conversion for \(keys)")
+            for scalar in continuation.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "failed to finish \(keys)\(continuation)")
+            _ = try conservativeLiveEngine.process(.enter)
+        }
+
         let unstableFragments = ["語がつ", "日強", "票樹", "高ニュ", "トク著", "大ヒョ", "代表シャン"]
         for (input, expected) in [
             ("daiisshou", "第1章"),

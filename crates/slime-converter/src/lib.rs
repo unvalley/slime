@@ -7472,7 +7472,34 @@ impl ConnectionMatrix {
         }
     }
 
+    // Every engine reads the same immutable bundled matrix. Consecutive
+    // keystrokes revisit most of the same POS pairs. Keep a bounded,
+    // thread-local direct-mapped cache containing no user text.
     fn cost(self, right_id: u16, left_id: u16) -> i32 {
+        use std::cell::Cell;
+        const SLOTS: usize = 4096;
+        thread_local! {
+            static COSTS: [Cell<Option<(u16, u16, u16)>>; SLOTS] = const {
+                [const { Cell::new(None) }; SLOTS]
+            };
+        }
+        let slot = (usize::from(right_id) * 257 + usize::from(left_id)) & (SLOTS - 1);
+        COSTS.with(|costs| {
+            if let Some((right, left, value)) = costs[slot].get()
+                && right == right_id
+                && left == left_id
+            {
+                return i32::from(value);
+            }
+            let cost = self.lookup_cost(right_id, left_id);
+            if let Ok(value) = u16::try_from(cost) {
+                costs[slot].set(Some((right_id, left_id, value)));
+            }
+            cost
+        })
+    }
+
+    fn lookup_cost(self, right_id: u16, left_id: u16) -> i32 {
         let right = usize::from(right_id);
         let left = usize::from(left_id);
         if right >= self.size || left >= self.size {
@@ -8932,6 +8959,21 @@ mod tests {
 
         assert!(!entry.reading.is_heap_allocated());
         assert!(!entry.surface.is_heap_allocated());
+    }
+
+    #[test]
+    fn repeated_connection_costs_match_the_matrix_even_on_slot_collisions() {
+        let matrix = ConnectionMatrix::bundled();
+        for (right, left) in [
+            (0, 257),
+            (1, 0),
+            (0, 257),
+            (0, 257),
+            (u16::MAX, 1),
+            (1, u16::MAX),
+        ] {
+            assert_eq!(matrix.cost(right, left), matrix.lookup_cost(right, left));
+        }
     }
 
     #[test]

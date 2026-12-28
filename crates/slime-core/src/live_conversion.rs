@@ -794,6 +794,46 @@ fn literal_winner(
     Decision::Literal
 }
 
+/// One mora followed by ん is often the start of a longer word.
+/// Count contracted sounds (しゅ, きょ, etc.) as one unit.
+pub(crate) fn short_nasal(reading: &str) -> bool {
+    reading.strip_suffix('ん').is_some_and(single_mora)
+}
+
+fn joins_previous_kana(c: char) -> bool {
+    matches!(
+        c,
+        'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゎ'
+    )
+}
+
+pub(crate) fn single_mora(reading: &str) -> bool {
+    let mut chars = reading.chars();
+    chars
+        .next()
+        .is_some_and(|c| crate::is_hiragana(c) && c != 'ん')
+        && chars.next().is_none_or(joins_previous_kana)
+        && chars.next().is_none()
+}
+
+/// A standalone kanji after a particle is just as provisional in the
+/// middle of a sentence. Keep the converted prefix, including punctuation.
+pub(crate) fn nasal_tail<'a>(reading: &'a str, surface: &'a str) -> Option<(&'a str, &'a str)> {
+    let mut chars = reading.strip_suffix('ん')?.char_indices().rev();
+    let (mut index, last) = chars.next()?;
+    if joins_previous_kana(last) {
+        index = chars.next()?.0;
+    }
+    let (before, tail) = reading.split_at(index);
+    let prefix = surface.strip_suffix(is_kanji)?;
+    let boundary = before.chars().next_back()?;
+    (short_nasal(tail)
+        && (crate::is_live_boundary_particle_character(boundary)
+            || matches!(boundary, '、' | '。' | '！' | '？'))
+        && prefix.ends_with(boundary))
+    .then_some((prefix, tail))
+}
+
 pub(crate) fn decide(
     dictionary: &Dictionary,
     user_data: &UserData,

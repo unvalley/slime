@@ -3877,8 +3877,17 @@ impl SlimeEngine {
             return None;
         }
         let resolved_reading = self.resolved_reading();
+        if (live_conversion::short_nasal(&resolved_reading)
+            || (live_conversion::single_mora(&resolved_reading)
+                && self.complete_raw_input().is_some_and(str::is_ascii)))
+            && self.session_history.previous_surface().is_none()
+        {
+            return None;
+        }
         let preview = self.live_preview.as_ref();
-        if preview.is_some_and(|preview| preview.reading != resolved_reading) {
+        if preview.is_some_and(|preview| {
+            preview.reading != resolved_reading || self.nasal_preview(preview).is_some()
+        }) {
             return None;
         }
 
@@ -5174,6 +5183,30 @@ impl SlimeEngine {
             .filter(|raw_input| !raw_input.is_empty())
     }
 
+    // Only change what is shown. Leaving the lattice checkpoint intact
+    // lets the next vowel, particle or word resolve the ambiguity normally.
+    fn nasal_preview(&self, preview: &LivePreview) -> Option<String> {
+        let reading = &preview.reading;
+        if !reading.ends_with('ん')
+            || !preview.surface.contains(is_kanji_character)
+            || self
+                .user_data
+                .exact_dictionary_surfaces(reading)
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        if live_conversion::short_nasal(reading)
+            && (!self.romaji.pending().is_empty()
+                || self.session_history.previous_surface().is_none())
+        {
+            return Some(reading.clone());
+        }
+        let (prefix, tail) = live_conversion::nasal_tail(reading, &preview.surface)?;
+        Some(joined_live_surface(prefix, tail))
+    }
+
     fn preedit(&self) -> String {
         if let Some(transformed) = &self.transformed_surface {
             return transformed.clone();
@@ -5190,9 +5223,17 @@ impl SlimeEngine {
         if let Some(preview) = &self.live_preview
             && !self.live_preview_suppressed
         {
-            let resolved = self.resolved_reading();
-            if resolved == preview.reading {
-                return preview.surface.clone();
+            // Pending consonants do not change the reading. Only n/nn
+            // can finish a kana on flush. Avoid cloning the composer and
+            // rebuilding the full string just to compare a suffix.
+            let covered = preview.reading.strip_prefix(&self.reading);
+            if matches!(
+                (self.romaji.pending(), covered),
+                ("", Some("")) | ("n" | "nn", Some("ん"))
+            ) {
+                return self
+                    .nasal_preview(preview)
+                    .unwrap_or_else(|| preview.surface.clone());
             }
 
             // Keep the surface only while the next kana is still pending.
@@ -5204,7 +5245,8 @@ impl SlimeEngine {
                 let mut preedit = String::with_capacity(
                     preview.surface.len() + tail.len() + self.romaji.preview().len(),
                 );
-                preedit.push_str(&preview.surface);
+                let protected = self.nasal_preview(preview);
+                preedit.push_str(protected.as_ref().unwrap_or(&preview.surface));
                 preedit.push_str(tail);
                 preedit.push_str(self.romaji.preview());
                 return preedit;
@@ -5313,35 +5355,42 @@ impl SlimeEngine {
         resolved
     }
 
+    fn pending_keeps_current_preview(&self, pending: &str) -> bool {
+        let Some(preview) = &self.live_preview else {
+            return false;
+        };
+        if pending.is_empty() {
+            return false;
+        }
+        if self.reading != preview.reading {
+            // Doubled consonants commit っ and keep the consonant pending.
+            return self.reading.strip_prefix(&preview.reading) == Some("っ");
+        }
+        // A single n can still start a new syllable. Do not let a
+        // speculative ん swallow a closed particle (今日は → 共犯) or
+        // double an explicit ん. Words like 日本 can still finish on n.
+        match pending {
+            "n" => {
+                self.reading.ends_with('ん')
+                    || preview.sealable_bunsetsu
+                    || preview.surface.ends_with("です")
+                    || preview.surface.ends_with("ます")
+                    || preview.surface.ends_with('て')
+            }
+            "nn" => false,
+            _ => true,
+        }
+    }
+
     fn refresh_live_preview(&mut self) {
         if !self.preferences.live_conversion {
             self.live_preview = None;
             return;
         }
 
-        // A single n can still start a new syllable. Do not let a
-        // speculative ん swallow a closed particle (今日は → 共犯) or
-        // double an explicit ん. Words like 日本 can still finish on n.
         let pending = self.romaji.pending();
-        if let Some(preview) = &self.live_preview {
-            if pending == "ny" && preview.reading == self.reading {
-                return;
-            }
-            if pending == "n"
-                && preview.reading == self.reading
-                && (self.reading.ends_with('ん')
-                    || preview.sealable_bunsetsu
-                    || preview.surface.ends_with("です")
-                    || preview.surface.ends_with("ます")
-                    || preview.surface.ends_with('て'))
-            {
-                return;
-            }
-            // Doubling a consonant commits っ while leaving the consonant
-            // pending. Show both without running an incomplete word search.
-            if !pending.is_empty() && self.reading.strip_prefix(&preview.reading) == Some("っ") {
-                return;
-            }
+        if self.pending_keeps_current_preview(pending) {
+            return;
         }
 
         // When n becomes ny, undo the speculative ん. Only the actual kana
@@ -5358,6 +5407,22 @@ impl SlimeEngine {
         } else {
             self.resolved_reading()
         };
+        // Do not spend a lattice search on a provisional ん or turn
+        // kan into 感 for a single frame. Keep the composer editable.
+        if ((matches!(pending, "n" | "nn") && live_conversion::short_nasal(&resolved))
+            || (pending.is_empty()
+                && live_conversion::single_mora(&resolved)
+                && resolved.chars().nth(1).is_some()
+                && self.complete_raw_input().is_some_and(str::is_ascii)))
+            && self
+                .user_data
+                .exact_dictionary_surfaces(&resolved)
+                .next()
+                .is_none()
+        {
+            self.set_live_soft_checkpoint_preview(&resolved, resolved.clone());
+            return;
+        }
         self.live_instability_guard = self.live_instability_guard.take().filter(|guard| {
             resolved.starts_with(&guard.rolled_back_reading)
                 && resolved
@@ -10649,6 +10714,74 @@ mod tests {
                     .contains(&SlimeAction::Commit(completed.to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn live_does_not_promote_a_provisional_nasal_in_any_romaji_syllable() {
+        let mut engine = live_test_engine();
+        for (kana, spelling) in slime_romaji::kana_spellings() {
+            let expected = format!("{kana}ん");
+            if kana == "ん"
+                || !kana.chars().all(super::is_hiragana)
+                || !spelling.bytes().all(|c| c.is_ascii_lowercase())
+            {
+                continue;
+            }
+            type_text(&mut engine, spelling);
+            engine.handle(InputEvent::Character('n'));
+            assert_eq!(engine.snapshot().preedit, expected, "{spelling}n");
+            assert!(engine.live_candidate_ranking_snapshot().is_none());
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn short_nasal_input_remains_editable_without_losing_completed_words() {
+        for delayed in [false, true] {
+            for (keys, shown, rest, target) in [
+                ("kan", "かん", "a", "かな"),
+                ("shu", "しゅ", "nkan", "瞬間"),
+                ("kan", "かん", "ri", "管理"),
+                ("kanj", "かんj", "i", "感じ"),
+                ("kanr", "かんr", "i", "管理"),
+                ("kann", "かん", "kei", "関係"),
+                ("kannke", "かんけ", "i", "関係"),
+                ("kannse", "かんせ", "i", "完成"),
+                ("kin", "きん", "ngaku", "金額"),
+                ("shun", "しゅん", "kan", "瞬間"),
+                ("hon", "ほん", "wo", "本を"),
+                ("kyounokan", "今日のかん", "ji", "今日の感じ"),
+                ("nihon", "日本", "go", "日本語"),
+                ("henkan", "変換", "seido", "変換精度"),
+            ] {
+                let mut engine = live_test_engine();
+                engine.set_delayed_live_ranking_available(delayed);
+                type_text(&mut engine, keys);
+                assert_eq!(
+                    engine.snapshot().preedit,
+                    shown,
+                    "{keys}, delayed={delayed}"
+                );
+                type_text(&mut engine, rest);
+                assert_eq!(
+                    engine.snapshot().preedit,
+                    target,
+                    "{keys}{rest}, delayed={delayed}"
+                );
+            }
+        }
+
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "kan");
+        engine.handle(InputEvent::Backspace);
+        assert_eq!(engine.snapshot().preedit, "か");
+        type_text(&mut engine, "n");
+        engine.handle(InputEvent::Space);
+        assert!(engine.snapshot().candidates.iter().any(|word| word == "感"));
     }
 
     #[test]

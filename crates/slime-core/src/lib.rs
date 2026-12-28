@@ -5386,18 +5386,18 @@ impl SlimeEngine {
                     || self.apply_live_fallback_preview(previous.as_ref(), &resolved)
             };
             if updated {
-                // A speculative n that remains literal adds no conversion
-                // evidence. Keep the actual kana preview, including its
-                // boundaries, until the syllable resolves (会議に, 日本語入力).
+                // A speculative n adds no evidence if it stays literal or
+                // turns a completed kanji word into a katakana fragment
+                // (代表者 → 代表シャン). Keep the actual kana preview,
+                // including its boundaries, until the syllable resolves.
                 if self.romaji.pending() == "n"
-                    && previous.as_ref().is_some_and(|p| {
-                        p.reading == self.reading
-                            && p.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
-                    })
-                    && self
-                        .live_preview
-                        .as_ref()
-                        .is_some_and(|p| p.surface.ends_with('ん'))
+                    && let Some(old) = previous.as_ref()
+                    && old.reading == self.reading
+                    && old.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
+                    && let Some(new) = self.live_preview.as_ref()
+                    && (new.surface.ends_with('ん')
+                        || (new.surface.ends_with('ン')
+                            && old.surface.ends_with(is_kanji_character)))
                 {
                     self.live_preview = previous;
                 }
@@ -5623,7 +5623,9 @@ impl SlimeEngine {
             *decision = LiveConversionDecision::Literal;
         } else if matches!(
             decision,
-            LiveConversionDecision::Confident(_) | LiveConversionDecision::StableExtension(_)
+            LiveConversionDecision::Confident(_)
+                | LiveConversionDecision::StableExtension(_)
+                | LiveConversionDecision::ProtectedLiteral(_)
         ) {
             self.live_instability_guard = None;
         }
@@ -9010,6 +9012,16 @@ fn live_suffix_context<'a>(
         .then(|| eligible_live_pending_prefix(previous))
         .flatten()
         .or_else(|| previous.pending_prefix.clone());
+    // Small kana attach to the preceding mora. A tentative word ending
+    // before one (小売 + ゅ) cannot be a boundary. Retain the older stable
+    // prefix while the suffix is re-evaluated as a whole.
+    let pending_prefix = pending_prefix.filter(|pending| {
+        !pending
+            .reading
+            .strip_prefix(&prefix.reading)
+            .and_then(|part| target_reading.strip_prefix(part))
+            .is_some_and(|rest| rest.starts_with(['ゃ', 'ゅ', 'ょ']))
+    });
     let previous_target_reading = previous
         .reading
         .strip_prefix(&prefix.reading)
@@ -10569,6 +10581,18 @@ mod tests {
     fn pending_romaji_preserves_the_display_until_the_syllable_resolves() {
         for (partial, shown, rest, completed) in [
             ("kyouhan", "今日はn", "aniwo", "今日は何を"),
+            (
+                "kyoujuunidaihyoushan",
+                "今日中に代表者n",
+                "o",
+                "今日中に代表者の",
+            ),
+            (
+                "ashitamadenitanntoushan",
+                "明日までに担当者n",
+                "o",
+                "明日までに担当者の",
+            ),
             ("ashitanokaigin", "明日の会議n", "i", "明日の会議に"),
             ("nihongony", "日本語ny", "uuryoku", "日本語入力"),
             ("sukoshimatt", "少しまっt", "e", "少し待って"),
@@ -10654,6 +10678,59 @@ mod tests {
                 assert!(!shown.contains(forbidden), "{keys}: {shown}");
             }
             assert_eq!(engine.snapshot().preedit, expected);
+        }
+    }
+
+    #[test]
+    fn incomplete_words_keep_the_confirmed_stem_and_finish_on_the_next_kana() {
+        for (keys, preview, next, expected) in [
+            ("こうにゅ", "こうにゅ", "う", "購入"),
+            ("とくちょ", "とくちょ", "う", "特徴"),
+            ("だいひょ", "だいひょ", "う", "代表"),
+            ("きょうのひょうじゅ", "今日のひょうじゅ", "ん", "今日の標準"),
+            ("しごとちゅ", "仕事ちゅ", "う", "仕事中"),
+            ("きほんじょうほ", "基本じょうほ", "う", "基本情報"),
+            (
+                "きょうじゅうにこうにゅうりれ",
+                "今日中に購入りれ",
+                "き",
+                "今日中に購入履歴",
+            ),
+            (
+                "あしたまでにひつよ",
+                "明日までにひつよ",
+                "う",
+                "明日までに必要",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().preedit, preview, "{keys}");
+            type_text(&mut engine, next);
+            assert_eq!(engine.snapshot().preedit, expected, "{keys}{next}");
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn live_word_completion_keeps_real_compounds_names_and_loanwords() {
+        for (input, expected) in [
+            ("とうきょうだいがく", "東京大学"),
+            ("ぜっこうちょう", "絶好調"),
+            ("けっしょうせん", "決勝戦"),
+            ("pasokon", "パソコン"),
+            (
+                "したがって、ぱりてぃたいしょうせいとは",
+                "したがって、パリティ対称性とは",
+            ),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "{input}");
         }
     }
 

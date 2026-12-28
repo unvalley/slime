@@ -2,6 +2,7 @@
 //!
 //! - `mozc-readings.fst`: FST mapping each reading to its byte offset in the
 //!   entries blob (readings are unique keys, byte-sorted).
+//! - `mozc-prefixes.fst`: likely incomplete compound and loanword readings.
 //! - `mozc-entries.bin`: 16-byte header (magic, entry count, max reading
 //!   bytes), then per-reading blocks: varint entry count followed by entries
 //!   of (varint surface offset, varint surface length, u16 left ID, u16 right
@@ -13,8 +14,10 @@
 //! Parsing 44 MB of TSV at every process start took ~390 ms and duplicated
 //! every string on the heap; the compiled form loads by pointer cast.
 
-use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+#[path = "src/completion.rs"]
+mod completion;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -35,6 +38,23 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
         read_entries_by_reading(&path, &mut by_reading);
     }
+    println!("cargo::rerun-if-changed=src/completion.rs");
+    let mut prefixes = BTreeSet::new();
+    for (reading, entries) in &by_reading {
+        for entry in entries {
+            prefixes.extend(completion::word_prefixes(
+                reading,
+                &entry.surface,
+                i32::from(entry.word_cost),
+            ));
+        }
+    }
+    let set = fst::Set::from_iter(prefixes).expect("build word prefix index");
+    fs::write(
+        Path::new(&out_dir).join("mozc-prefixes.fst"),
+        set.as_fst().as_bytes(),
+    )
+    .expect("write word prefix index");
     write_reverse_dictionary(&by_reading, Path::new(&out_dir));
     write_compact_dictionary(by_reading, Path::new(&out_dir));
 }

@@ -720,7 +720,15 @@ enum AdapterTests {
             "Enter should retain the resolved LIVE text"
         )
 
+        let unstableFragments = ["語がつ", "日強", "票樹", "高ニュ", "トク著", "大ヒョ", "代表シャン"]
         for (input, expected) in [
+            ("kounyuu", "購入"),
+            ("tokuchou", "特徴"),
+            ("daihyou", "代表"),
+            ("hyoujunn", "標準"),
+            ("ashitamadenihitsuyou", "明日までに必要"),
+            ("kyoujuunidaihyoushanonamae", "今日中に代表者の名前"),
+            ("kyoujuunikounyuurireki", "今日中に購入履歴"),
             ("tashikameruhitsuyougaaru", "確かめる必要がある"),
             ("kaiginoshiryouwotsukurimasu", "会議の資料を作ります"),
             ("gogatsunorenkyuu", "5月の連休"),
@@ -730,8 +738,7 @@ enum AdapterTests {
                 let actions = try conservativeLiveEngine.process(.character(scalar))
                 livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
                 try expect(
-                    livePreedit?.contains("語がつ") != true
-                        && livePreedit?.contains("日強") != true
+                    !unstableFragments.contains(where: { livePreedit?.contains($0) == true })
                         && livePreedit != "日本語のにゅうりょくほ",
                     "an unfinished suffix should keep the displayed word"
                 )

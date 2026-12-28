@@ -2,6 +2,7 @@
 //! dictionary.
 
 mod compact;
+mod completion;
 mod pronunciation;
 mod ranking;
 mod symbol_candidates;
@@ -93,6 +94,7 @@ pub struct DictionaryLayer {
     id: CompactString,
     name: CompactString,
     entries: Arc<[DictionaryEntry]>,
+    word_prefixes: Arc<HashSet<CompactString>>,
     max_reading_bytes: usize,
 }
 
@@ -104,6 +106,13 @@ impl DictionaryLayer {
         mut entries: Vec<DictionaryEntry>,
     ) -> Self {
         sort_entries(&mut entries);
+        let word_prefixes = entries
+            .iter()
+            .flat_map(|entry| {
+                completion::word_prefixes(&entry.reading, &entry.surface, entry.word_cost)
+            })
+            .map(CompactString::from)
+            .collect();
         let max_reading_bytes = entries
             .iter()
             .map(|entry| entry.reading.len())
@@ -113,6 +122,7 @@ impl DictionaryLayer {
             id: id.into(),
             name: name.into(),
             entries: entries.into(),
+            word_prefixes: Arc::new(word_prefixes),
             max_reading_bytes,
         }
     }
@@ -2548,6 +2558,18 @@ impl Dictionary {
         let mut found = false;
         self.for_each_exact(reading, |_| found = true);
         found
+    }
+
+    /// A short extension could finish a common compound or loanword.
+    /// No prediction is emitted and no continuation search is performed.
+    #[must_use]
+    pub fn has_word_completion(&self, prefix: &str) -> bool {
+        self.bundled
+            .is_some_and(|dict| dict.has_word_completion(prefix))
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.word_prefixes.contains(prefix))
     }
 
     /// Returns whether an exact reading-surface pair is already present.
@@ -12380,6 +12402,34 @@ mod tests {
         // 感じ is the cheaper word; 漢字-first would need context or user
         // history, never a cost override in the bundled dictionary.
         assert_eq!(dictionary.candidates("かんじ")[0].surface, "感じ");
+    }
+
+    #[test]
+    fn word_completion_uses_proper_prefixes_of_bundled_and_supplemental_words() {
+        let layer = DictionaryLayer::new(
+            "custom",
+            "追加",
+            vec![
+                DictionaryEntry::new("ぬぬぬぬぬ", "試験", 100),
+                DictionaryEntry::new("むむむむむ", "テスト", 6_000),
+                DictionaryEntry::new("へへへへへ", "希少", 6_001),
+            ],
+        );
+        let dictionary = Dictionary::bundled_with_layers(vec![layer]);
+        for prefix in [
+            "こうにゅ",
+            "とくちょ",
+            "ひょうじゅ",
+            "ぬぬ",
+            "ぬぬぬぬ",
+            "むむむむ",
+        ] {
+            assert!(dictionary.has_word_completion(prefix), "{prefix}");
+        }
+        for prefix in ["", "ぬ", "ぬぬぬぬぬ", "むむむ", "へへへへ"] {
+            assert!(!dictionary.has_word_completion(prefix), "{prefix}");
+        }
+        assert!(!dictionary.has_exact_entry("ぬぬぬぬ", "試験"));
     }
 
     #[test]

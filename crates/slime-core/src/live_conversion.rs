@@ -1103,6 +1103,76 @@ fn shared_predicate_has_local_support(
         && changed_segment_has_local_continuity_margin(dictionary, best, prefix.chars().count())
 }
 
+/// A cheap connection between two short entries can obscure the start of
+/// a single word (票 + 樹 before 標準, 高 + ニュ before 購入). Only defer
+/// the split while the reading can still complete a dictionary word.
+fn incomplete_word_preview(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    display: DisplaySurfaces<'_>,
+) -> Option<String> {
+    let last = best.segments.last()?;
+    if last.reading.chars().count() > MAXIMUM_TRAILING_FRAGMENT_READING_CHARACTERS
+        || contains_decimal_digit(&best.surface)
+    {
+        return None;
+    }
+    let stem = best.surface.strip_suffix(&last.surface)?;
+    let previous = display.previous.or(display.stable).unwrap_or(reading);
+    let dangling = last.reading.ends_with(['ゃ', 'ゅ', 'ょ', 'っ'])
+        && last.surface.chars().all(is_katakana_letter)
+        && last.surface.chars().count() <= 2;
+    if dangling && !stem.ends_with(is_katakana_letter) && previous.starts_with(stem) {
+        return Some(crate::joined_live_surface(stem, &last.reading));
+    }
+    let [.., left, _] = best.segments.as_slice() else {
+        return None;
+    };
+    let is_word = |c| is_kanji(c) || is_katakana_letter(c) || c == 'ー';
+    let literal = last.surface == last.reading && last.reading.chars().count() == 1;
+    // A complete compound with a literal inflection is not two
+    // converted fragments. Keep it available for the following particle.
+    if literal && left.surface.chars().count() >= 2 && left.surface.chars().all(is_kanji) {
+        return None;
+    }
+    if !left.surface.chars().all(is_word)
+        || (!last.surface.contains(is_kanji) && !left.surface.contains(is_kanji) && !literal)
+        || (!last.surface.chars().all(is_word) && !literal)
+        || (literal
+            && last
+                .reading
+                .starts_with(crate::is_live_boundary_particle_character))
+    {
+        return None;
+    }
+    let prefix = stem.strip_suffix(&left.surface)?;
+    let before = reading
+        .strip_suffix(&last.reading)?
+        .strip_suffix(&left.reading)?;
+    let tail = &reading[before.len()..];
+    if (!previous.starts_with(prefix) && !reading.starts_with(previous))
+        || tail.chars().count() > 8
+        || !dictionary.has_word_completion(tail)
+        || dictionary.has_exact_entry(tail, best.surface.strip_prefix(prefix)?)
+    {
+        return None;
+    }
+    if left.surface.chars().count() >= 2
+        && (previous.starts_with(stem)
+            || (display.marked_prefix.is_some()
+                && left.surface.chars().all(is_kanji)
+                && !literal
+                && dictionary.has_exact_entry(&left.reading, &left.surface)))
+    {
+        if literal {
+            return None;
+        }
+        return Some(crate::joined_live_surface(stem, &last.reading));
+    }
+    Some(crate::joined_live_surface(prefix, tail))
+}
+
 /// Look at the last word independently of the length of the sentence.
 /// Connection costs can make two short fragments look like a strong
 /// winner (確かめる + 日 + 強) even when the local reading is ambiguous.
@@ -1113,14 +1183,15 @@ fn fragment_preview(
     other: Option<&Conversion>,
     display: DisplaySurfaces<'_>,
 ) -> Option<String> {
-    let other = other?;
+    if let Some(surface) = incomplete_word_preview(dictionary, reading, best, display) {
+        return Some(surface);
+    }
     let [.., left, last] = best.segments.as_slice() else {
         return None;
     };
     if !last.surface.starts_with(is_kanji)
         || last.surface.chars().count() != 1
         || last.reading.chars().count() > 2
-        || other.cost.saturating_sub(best.cost) >= MINIMUM_SINGLE_IDEOGRAPH_COST_MARGIN
         || contains_decimal_digit(&best.surface)
     {
         return None;
@@ -1133,9 +1204,16 @@ fn fragment_preview(
             .surface
             .ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る'])
         && (left.surface.contains(is_kanji) || left.surface == "する")
-        && display.previous == Some(stem)
+        && (display.previous == Some(stem)
+            || display
+                .stable
+                .and_then(|stable| stable.strip_suffix(&last.reading))
+                == Some(stem))
     {
         return Some(crate::joined_live_surface(stem, &last.reading));
+    }
+    if other?.cost.saturating_sub(best.cost) >= MINIMUM_SINGLE_IDEOGRAPH_COST_MARGIN {
+        return None;
     }
 
     // A dictionary entry may include a literal lead-in (その日).
@@ -1745,9 +1823,17 @@ fn is_numeric_unit(surface: &str) -> bool {
 
 fn numeric_segment_cost_margin(conversion: &Conversion, index: usize) -> i32 {
     let following = conversion.segments.get(index + 1);
-    if following
-        .is_some_and(|segment| matches!(segment.surface.as_str(), "個" | "度" | "時" | "期"))
-    {
+    // A particle followed by a one-kana fragment can be mistaken for
+    // a number and counter (明日までに + ひ → 明日まで2日).
+    let number = &conversion.segments[index];
+    let ambiguous_particle = number.reading.chars().count() == 1
+        && number
+            .reading
+            .starts_with(crate::is_live_boundary_particle_character);
+    if following.is_some_and(|segment| {
+        matches!(segment.surface.as_str(), "個" | "度" | "時" | "期")
+            || (ambiguous_particle && segment.reading.chars().count() == 1)
+    }) {
         MINIMUM_AMBIGUOUS_NUMERIC_UNIT_COST_MARGIN
     } else {
         MINIMUM_COST_MARGIN

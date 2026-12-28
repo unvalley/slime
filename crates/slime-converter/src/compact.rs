@@ -29,6 +29,7 @@ pub(crate) struct CompactEntry {
 
 pub(crate) struct CompactDictionary {
     fst: fst::raw::Fst<&'static [u8]>,
+    word_prefixes: fst::Set<&'static [u8]>,
     reverse_fst: fst::raw::Fst<&'static [u8]>,
     entry_count: usize,
     max_reading_bytes: usize,
@@ -56,11 +57,19 @@ impl CompactDictionary {
                 u32::from_le_bytes(ENTRIES[8..12].try_into().expect("header slice")) as usize;
             Self {
                 fst: fst::raw::Fst::new(READINGS_FST).expect("valid bundled reading FST"),
+                word_prefixes: fst::Set::new(
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-prefixes.fst"))[..],
+                )
+                .expect("valid bundled word prefixes"),
                 reverse_fst: fst::raw::Fst::new(REVERSE_FST).expect("valid bundled reverse FST"),
                 entry_count,
                 max_reading_bytes,
             }
         })
+    }
+
+    pub(crate) fn has_word_completion(&self, prefix: &str) -> bool {
+        self.word_prefixes.contains(prefix)
     }
 
     pub(crate) fn entry_count(&self) -> usize {

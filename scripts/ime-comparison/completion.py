@@ -1,4 +1,4 @@
-"""Compare top-k recall on natural nouns, including out-of-dictionary words."""
+"""Paired completion scores for nouns and naturally occurring phrase prefixes."""
 import argparse
 import csv
 import hashlib
@@ -6,26 +6,57 @@ from pathlib import Path
 import re
 
 from compare import OUTPUT, ROOT, Slime
-from sentences import GSD, GSD_SHA, token_reading
+from sentences import GSD, GSD_SHA, VALIDATION, romaji, token_reading
+
+
+def corpus(source, checksum, context=False):
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != checksum:
+        raise ValueError("Unexpected GSD release")
+    pairs = set()
+    preceding = []
+    for line in data.decode().splitlines():
+        if not line or line.startswith("#"):
+            preceding.clear()
+            continue
+        token = line.split("\t")
+        surface, pos = token[1], token[3]
+        if not re.fullmatch("[ぁ-んァ-ヶ一-龥々ー]+", surface):
+            preceding.clear()
+            continue
+        reading = token_reading(surface, token[-1])
+        if not re.fullmatch("[ぁ-んー]+", reading):
+            preceding.clear()
+            continue
+        if pos in {"NOUN", "PROPN"}:
+            if not context and len(reading) >= 6:
+                pairs.add((reading, surface))
+            elif context and len(reading) >= 5 and preceding and preceding[-1][2] == "ADP":
+                # The preceding bunsetsu and particle are part of the target.
+                # Never splice in a hand-picked lead or supply a gold conversion.
+                lead = "".join(t[0] for t in preceding)
+                expected = "".join(t[1] for t in preceding)
+                if len(preceding) >= 2 and len(lead) <= 16:
+                    pairs.add((lead + reading, expected + surface))
+        if "BunsetuBILabel=B" in token[-1]:
+            preceding.clear()
+        preceding.append((reading, surface, pos))
+    return pairs
 
 
 def nouns():
-    data = GSD.read_bytes()
-    if hashlib.sha256(data).hexdigest() != GSD_SHA:
-        raise ValueError("Unexpected GSD release")
-    pairs = set()
-    for line in data.decode().splitlines():
-        if not line or line.startswith("#"):
-            continue
-        token = line.split("\t")
-        if token[3] not in {"NOUN", "PROPN"}:
-            continue
-        if not re.fullmatch("[ぁ-んァ-ヶ一-龥々ー]+", token[1]):
-            continue
-        reading = token_reading(token[1], token[-1])
-        if re.fullmatch("[ぁ-んー]{6,}", reading):
-            pairs.add((reading, token[1]))
-    return sorted(pairs)
+    return sorted(corpus(GSD, GSD_SHA))
+
+
+def cases(suite):
+    context = suite.startswith("context")
+    train = corpus(GSD, GSD_SHA, context)
+    if not suite.endswith("validation"):
+        return sorted(train)
+    held = set()
+    for split, checksum in VALIDATION:
+        held.update(corpus(GSD.with_name(f"ja_gsd-ud-{split}.conllu"), checksum, context))
+    return sorted(held - train)
 
 
 def main():
@@ -33,23 +64,30 @@ def main():
     parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
+    parser.add_argument("--suite", choices=("nouns", "validation", "context", "context-validation"), default="nouns")
+    parser.add_argument("--omit", type=int, default=2, choices=range(1, 6))
+    parser.add_argument("--romaji", action="store_true")
     args = parser.parse_args()
-    pairs = nouns()
-    prefixes = sorted({reading[:-2] for reading, _ in pairs})
+    pairs = cases(args.suite)
+    prefixes = sorted({reading[:-args.omit] for reading, _ in pairs})
+    if not pairs:
+        raise ValueError("No completion test cases")
     results = {}
     for name, library in (("baseline", args.baseline), ("current", args.library)):
         engine = Slime(library)
-        results[name] = {p: engine.replay(p, candidates=True)[:3] for p in prefixes}
+        results[name] = {p: engine.replay(romaji(p) if args.romaji else p, candidates=True)[:3]
+                         for p in prefixes}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", newline="", encoding="utf-8") as out:
         writer = csv.writer(out, delimiter="\t")
         writer.writerow(["reading", "expected", "baseline", "current"])
         for reading, expected in pairs:
-            writer.writerow([reading, expected, *("|".join(r[reading[:-2]]) for r in results.values())])
-    print("nouns", len(pairs), "distinct prefixes", len(prefixes))
+            prefix = reading[:-args.omit]
+            writer.writerow([reading, expected, *("|".join(r[prefix]) for r in results.values())])
+    print(args.suite, len(pairs), "distinct prefixes", len(prefixes))
     lost = set()
     for k in (1, 3):
-        previous, current = ({(r, w) for r, w in pairs if w in output[r[:-2]][:k]}
+        previous, current = ({(r, w) for r, w in pairs if w in output[r[:-args.omit]][:k]}
                              for output in results.values())
         lost.update(previous - current)
         print(f"top{k}", len(previous), len(current), "gains", len(current - previous),

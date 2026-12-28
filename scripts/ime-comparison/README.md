@@ -72,6 +72,17 @@ python3 scripts/ime-comparison/deletion.py
 
 `completion.py` は GSD train の名詞・固有名詞から、読みが6文字以上ある語を抽出し、同じ読みと表記の組を一度ずつ評価する。末尾2文字を省き、辞書外の単語や候補なしも分母に含める。元の辞書内テストとは別に、上位1件・3件の改善と悪化をそれぞれ数える。どちらかで旧版の正解を落としたら失敗する。
 
+文中の補完では、直前の文節が助詞で終わる場合に、その文節（読み16文字以内）と続く名詞・固有名詞（読み5文字以上）を一緒に入力する。前半の変換も含めて完全一致で採点する。同じ入力に複数の正解がある場合も、読みと表記の組ごとに1件と数える。エンジンには入力したキーだけを渡し、正解の文節境界も表記も渡さない。
+
+```sh
+for suite in nouns context validation context-validation; do
+  python3 scripts/ime-comparison/completion.py --baseline /path/to/previous/libslime_ffi.dylib \
+    --suite "$suite" --romaji --output "target/evaluation/ime-comparison/$suite-romaji.tsv" || exit 1
+done
+```
+
+`--romaji` で一般文と同じローマ字表を使う。省略するとかな入力になる。`--omit` は省く末尾の読みを1〜5文字で指定する。入力が短く候補が出ない場合も採点する。`validation` と `context-validation` は公式 dev と test から同じ条件で抽出し、それぞれ train と同じ読み・表記の組を除く。単語自体や入力途中の読みは重なる場合がある。Apple の Tab 候補順位は取得できないため、この試験は Slime の新旧比較に限る。
+
 `deletion.py` は入力途中と入力後の表示から空になるまで Delete を繰り返し、毎回末尾の1文字だけが消え、意図しない確定がないことを確認する。結合文字の境界、削除後の追加入力、変換し直した結果の確定はRustテストで検証する。
 
 ## 入力途中の回帰チェック

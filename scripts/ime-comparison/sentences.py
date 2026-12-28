@@ -13,6 +13,12 @@ GSD = ROOT / 'target/evaluation/ud-japanese-gsd/r2.18/ja_gsd-ud-train.conllu'
 GSD_SHA = '99f67fd88257e7cfe81d81c4b8ee98aff85fc22bb525d907475a2856c8cfa9f3'
 
 
+VALIDATION = [
+    ('dev', '18d266e29336ef619787a928d89d20f2e64188be70d5b37829e3aadc5bb6b841'),
+    ('test', '5f50ee6ed45c7ebda3787e593eaf5e9a225f25e53f6b4b32df778031862c843f'),
+]
+
+
 def spellings():
     source = (ROOT / 'crates/slime-romaji/src/lib.rs').read_text()
     table = source.split('const ROMAJI_TABLE:')[1].split('];')[0]
@@ -95,10 +101,7 @@ def cases(suite):
         # A separate check after investigating paired regressions in train.
         seen = {row[0] for row in items}
         held = {}
-        for split, checksum in [
-            ('dev', '18d266e29336ef619787a928d89d20f2e64188be70d5b37829e3aadc5bb6b841'),
-            ('test', '5f50ee6ed45c7ebda3787e593eaf5e9a225f25e53f6b4b32df778031862c843f'),
-        ]:
+        for split, checksum in VALIDATION:
             for row in natural(GSD.with_name(f'ja_gsd-ud-{split}.conllu'), checksum):
                 if row[0] not in seen:
                     held.setdefault(row[0], row)

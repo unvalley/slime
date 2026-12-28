@@ -57,6 +57,15 @@ def main():
             writer.writerow([k, w, *("|".join(o[k]) for o in menus)])
     print("pairs", len(pairs), "menus", len(keys))
     print("total entries", *(sum(map(len, o.values())) for o in menus))
+    old, new = menus
+    print("shorter", sum(len(new[k]) < len(old[k]) for k in keys),
+          "longer", sum(len(new[k]) > len(old[k]) for k in keys))
+    # Shape only. This includes correct forms like お茶 and is not a quality gate.
+    print("hiragana before kanji in first nine", *(
+        sum(bool(re.match(r"^[ぁ-ん]+[一-龥]", word))
+            for menu in output.values() for word in menu[:9])
+        for output in menus
+    ))
     lost = set()
     for n in (1, 3, 9, None):
         previous, current = ({(k, w) for k, w in pairs if w in o[k][:n]} for o in menus)

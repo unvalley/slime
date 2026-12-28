@@ -2217,6 +2217,40 @@ pub struct Snapshot {
     pub selected: Option<usize>,
 }
 
+/// The next consonant narrows suggestions without changing the kana
+/// reading. Retain one positive bundled lookup per composition. Never
+/// retain history, user text, or a filtered list of pending matches.
+#[derive(Clone, Debug, Default)]
+struct WordCompletions {
+    prefix_bytes: usize,
+    entries: Vec<slime_converter::DictionaryEntry>,
+}
+
+impl WordCompletions {
+    fn lookup(
+        &mut self,
+        dictionary: &Dictionary,
+        reading: &str,
+    ) -> &[slime_converter::DictionaryEntry] {
+        if self.prefix_bytes != reading.len()
+            || self
+                .entries
+                .first()
+                .is_none_or(|e| !e.reading.starts_with(reading))
+        {
+            let entries = dictionary.word_completions(reading);
+            if entries.is_empty() {
+                // An unsuccessful full reading can still have a cached
+                // suggestion after punctuation or a particle.
+                return &[];
+            }
+            self.prefix_bytes = reading.len();
+            self.entries = entries;
+        }
+        &self.entries
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct SurfaceEdit {
     /// Delete edits marked text directly. Until the next deliberate input,
@@ -2259,6 +2293,7 @@ pub struct SlimeEngine {
     live_preview: Option<LivePreview>,
     live_preview_suppressed: bool,
     edit: SurfaceEdit,
+    word_completions: WordCompletions,
     delayed_live_ranking: DelayedLiveRankingAvailability,
     /// The prior reading was a prefix-fragile exact word intentionally left
     /// literal for delayed ranking. This is separate from `live_preview` so
@@ -2327,6 +2362,7 @@ impl SlimeEngine {
             live_preview: None,
             live_preview_suppressed: false,
             edit: SurfaceEdit::default(),
+            word_completions: WordCompletions::default(),
             delayed_live_ranking: DelayedLiveRankingAvailability::Unavailable,
             deferred_fragile_reading: None,
             live_instability_guard: None,
@@ -5437,6 +5473,7 @@ impl SlimeEngine {
         self.romaji.clear();
         self.reading.clear();
         self.edit.prefix.clear();
+        self.word_completions = WordCompletions::default();
         self.edit.removed_consonant = false;
         self.raw_input.get_or_insert_default().clear();
         self.live_preview = None;
@@ -7031,26 +7068,40 @@ impl SlimeEngine {
         .map(|p| (p.surface.as_str(), p.reading.len()))
     }
 
-    fn suggest_words(&self, suggestions: &mut Vec<String>, lead: &str, reading: &str) {
+    fn suggest_words(&mut self, suggestions: &mut Vec<String>, after_boundary: bool) {
+        let (lead_len, reading_start) = if after_boundary {
+            let Some((lead, start)) = self.completion_boundary(&self.reading) else {
+                return;
+            };
+            (lead.len(), start)
+        } else {
+            (0, 0)
+        };
+        let reading = &self.reading[reading_start..];
         let pending = self.romaji.pending();
-        for entry in self.dictionary.word_completions(reading) {
-            // A fully converted word after a boundary should be extended,
-            // not replaced by an unrelated homophone such as 住所 → 重症.
-            if !lead.is_empty()
-                && let Some(tail) = self
-                    .live_preview
-                    .as_ref()
-                    .and_then(|p| p.surface.strip_prefix(lead))
-                && tail.ends_with(is_kanji_character)
-                && !entry.surface.starts_with(tail)
-            {
+        let entries = self.word_completions.lookup(&self.dictionary, reading);
+        if entries.is_empty() {
+            return;
+        }
+        let (lead, tail) = self
+            .live_preview
+            .as_ref()
+            .map_or(("", ""), |p| p.surface.split_at(lead_len));
+        let preserve_word = !lead.is_empty() && tail.ends_with(is_kanji_character);
+        let continuations =
+            (!pending.is_empty()).then(|| slime_romaji::kana_continuations(pending));
+        for entry in entries {
+            // Extend a converted word rather than swapping it for a
+            // different homophone (住所 → 重症).
+            if preserve_word && !entry.surface.starts_with(tail) {
                 continue;
             }
             let remaining = &entry.reading[reading.len()..];
             let matches_pending = pending.is_empty()
                 || (pending == "nn" && remaining.starts_with('ん'))
-                || slime_romaji::kana_spellings()
-                    .any(|(kana, keys)| keys.starts_with(pending) && remaining.starts_with(kana));
+                || continuations
+                    .clone()
+                    .is_some_and(|mut iter| iter.any(|kana| remaining.starts_with(kana)));
             if !matches_pending {
                 continue;
             }
@@ -7104,11 +7155,9 @@ impl SlimeEngine {
                 }
             }
             if suggestions.is_empty() {
-                self.suggest_words(&mut suggestions, "", &self.reading);
-                if suggestions.is_empty()
-                    && let Some((lead, boundary)) = self.completion_boundary(&self.reading)
-                {
-                    self.suggest_words(&mut suggestions, lead, &self.reading[boundary..]);
+                self.suggest_words(&mut suggestions, false);
+                if suggestions.is_empty() {
+                    self.suggest_words(&mut suggestions, true);
                 }
             }
         }

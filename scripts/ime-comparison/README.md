@@ -93,6 +93,18 @@ done
 
 `--romaji` で一般文と同じローマ字表を使う。省略するとかな入力になる。`--omit` は省く末尾の読みを1〜5文字で指定する。入力が短く候補が出ない場合も採点する。`validation` と `context-validation` は公式 dev と test から同じ条件で抽出し、それぞれ train と同じ読み・表記の組を除く。単語自体や入力途中の読みは重なる場合がある。Apple の Tab 候補順位は取得できないため、この試験は Slime の新旧比較に限る。
 
+別コーパスでも確認する場合は [UD Japanese PUD r2.18](https://github.com/UniversalDependencies/UD_Japanese-PUD/tree/r2.18) を使う。`pud` は単語、`context-pud` は文中の補完を評価する。いずれも GSD の train、dev、test と同じ読み・表記の組を除く。
+
+```sh
+pud=target/evaluation/ud-japanese-pud/r2.18
+mkdir -p "$pud"
+curl -fsSL https://raw.githubusercontent.com/UniversalDependencies/UD_Japanese-PUD/r2.18/ja_pud-ud-test.conllu -o "$pud/ja_pud-ud-test.conllu"
+for suite in pud context-pud; do
+  python3 scripts/ime-comparison/completion.py --baseline /path/to/previous/libslime_ffi.dylib \
+    --suite "$suite" --romaji --output "target/evaluation/ime-comparison/$suite-romaji.tsv" || exit 1
+done
+```
+
 `deletion.py` は入力途中と入力後の表示から空になるまで Delete を繰り返し、毎回末尾の1文字だけが消え、意図しない確定がないことを確認する。結合文字の境界、削除後の追加入力、変換し直した結果の確定はRustテストで検証する。
 
 ## 入力途中の回帰チェック

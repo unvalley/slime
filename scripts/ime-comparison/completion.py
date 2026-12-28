@@ -9,10 +9,14 @@ from compare import OUTPUT, ROOT, Slime
 from sentences import GSD, GSD_SHA, VALIDATION, romaji, token_reading
 
 
+PUD = ROOT / "target/evaluation/ud-japanese-pud/r2.18/ja_pud-ud-test.conllu"
+PUD_SHA = "7ac51383189bdf5513102f9f8ac7ee1b967d5449f8c2dc1a9108fa21a8f1a688"
+
+
 def corpus(source, checksum, context=False):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != checksum:
-        raise ValueError("Unexpected GSD release")
+        raise ValueError("Unexpected UD release")
     pairs = set()
     preceding = []
     for line in data.decode().splitlines():
@@ -51,11 +55,13 @@ def nouns():
 def cases(suite):
     context = suite.startswith("context")
     train = corpus(GSD, GSD_SHA, context)
-    if not suite.endswith("validation"):
+    if suite in ("nouns", "context"):
         return sorted(train)
     held = set()
     for split, checksum in VALIDATION:
         held.update(corpus(GSD.with_name(f"ja_gsd-ud-{split}.conllu"), checksum, context))
+    if suite.endswith("pud"):
+        return sorted(corpus(PUD, PUD_SHA, context) - train - held)
     return sorted(held - train)
 
 
@@ -64,7 +70,9 @@ def main():
     parser.add_argument("--library", type=Path, default=ROOT / "target/release/libslime_ffi.dylib")
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
-    parser.add_argument("--suite", choices=("nouns", "validation", "context", "context-validation"), default="nouns")
+    parser.add_argument("--suite", default="nouns", choices=(
+        "nouns", "validation", "context", "context-validation", "pud", "context-pud",
+    ))
     parser.add_argument("--omit", type=int, default=2, choices=range(1, 6))
     parser.add_argument("--romaji", action="store_true")
     args = parser.parse_args()

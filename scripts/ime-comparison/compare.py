@@ -20,6 +20,16 @@ class Buffer(c.Structure):
 
 
 class Slime:
+    @classmethod
+    def installed(cls, bundle):
+        root = bundle.expanduser().resolve() / "Contents"
+        info = plistlib.loads((root / "Info.plist").read_bytes())
+        if (info.get("CFBundleIdentifier") != "com.unvalley.inputmethod.Slime" or
+                info.get("SlimeNeuralProfile") != "high-accuracy"):
+            raise ValueError("Expected a high-accuracy Slime bundle")
+        print("Slime", info["CFBundleVersion"], info["SlimeNeuralProfile"], root)
+        return cls(root / "Frameworks/libslime_ffi.dylib", root / "Resources/SlimeNeuralModel.gguf")
+
     def __init__(self, path, model=None):
         lib = c.CDLL(str(path.resolve()))
 
@@ -70,7 +80,12 @@ class Slime:
             if space_candidates:
                 actions = self.read(self.process(handle, 1, 0))
             if candidates or space_candidates:
-                return next((a["candidates"] for a in actions if a["type"] == "show_candidates"), [])
+                menu = next((a["candidates"] for a in actions if a["type"] == "show_candidates"), [])
+                if tab and menu:
+                    accepted = self.read(self.process(handle, 8, 0))
+                    if not any(a["type"] == "commit" and a["text"] == menu[0] for a in accepted):
+                        raise RuntimeError(f"Tab did not accept the first candidate for {keys}")
+                return menu
             live = next(a["text"] for a in actions if a["type"] == "update_preedit")
             after = self.read(self.process(handle, 8 if tab else 1, 0))
             kind = "commit" if tab else "update_preedit"
@@ -79,7 +94,7 @@ class Slime:
             self.destroy(handle)
 
 
-def capture(inputs, dest):
+def capture(inputs, dest, *, predictions=False):
     checkpoint = dest.with_suffix(".partial")
     rows = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
     if [r[:2] for r in rows] != inputs[:len(rows)]:
@@ -108,7 +123,7 @@ def capture(inputs, dest):
         prior = current()
         try:
             subprocess.run(["open", "-n", "-W", "--stderr", folder / "error.log", app,
-                            "--args", raw, output, prior], check=True)
+                            "--args", raw, output, prior, *(["--predictions"] if predictions else [])], check=True)
         finally:
             if current() == "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese" and current() != prior:
                 subprocess.run([register, app, "com.unvalley.SlimeComparison", "--select-id", prior], check=True)

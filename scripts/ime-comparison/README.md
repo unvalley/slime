@@ -125,3 +125,19 @@ done
 ```sh
 python3 scripts/ime-comparison/sentences.py validation --slime-only --baseline "$BEFORE" --library "$AFTER"
 ```
+
+## インストール済みの高精度版と Apple 日本語入力の比較
+
+一般文と補完の節にある GSD と PUD のファイルを準備する。Slime は指定したアプリのライブラリと GGUF を読み込み、各入力で高精度プロファイルの起動を確認する。失敗した場合は測定を中止する。個人の履歴を読み込まず毎回新しいエンジンで再生する。Apple 側はこの Mac の設定や学習状態が反映される。採取中はほかのアプリに切り替えない。生の出力には個人の候補が含まれ得るためローカルでのみ扱う。
+
+```sh
+app="$HOME/Library/Input Methods/Slime.app"
+s=scripts/ime-comparison
+python3 "$s/sentences.py" general --bundle "$app" --capture-apple
+python3 "$s/predictions.py" --bundle "$app" --capture-apple --output target/before.jsonl
+# 変更後は同一の Apple 測定結果を再利用
+python3 "$s/sentences.py" general --bundle "$app"
+python3 "$s/predictions.py" --bundle "$app" --previous target/before.jsonl --output target/after.jsonl
+```
+
+補完は GSD dev/test と PUD の文中名詞と単独名詞の計1,107件。読みの末尾2文字を除いたローマ字入力1,106通りを両者で共有する。Apple の採取は約20分。最後のキーから400ミリ秒待ち、Tab ごとに25ミリ秒待って本文に現れる文字列を最大3件記録する。初期値または同じ候補に戻ると打ち切る。通常変換が混ざる可能性があり、候補ウィンドウ内の全項目を取得する方法とは結果が異なる。Slime は表示候補の先頭3件を取り、Tab で第1候補が確定することも確認する。候補なしも分母に含め、完全一致で採点する。旧版の正解を1件でも失うと比較コマンドは失敗する。

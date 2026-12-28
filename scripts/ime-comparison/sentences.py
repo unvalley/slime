@@ -133,6 +133,7 @@ def measure(inputs, engine, dest):
         writer.writerow(['keys', 'reading', 'expected', 'live', 'space'])
         for keys, reading, expected in inputs:
             writer.writerow([keys, reading, expected, *engine.replay(keys)])
+            out.flush()
 
 
 def read_measurements(inputs, path):
@@ -152,9 +153,11 @@ def main():
     parser.add_argument('--measure-only', action='store_true')
     parser.add_argument('--measurements', type=Path)
     parser.add_argument('--baseline-measurements', type=Path)
-    parser.add_argument('--library', type=Path, default=ROOT / 'target/release/libslime_ffi.dylib')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--library', type=Path, default=ROOT / 'target/release/libslime_ffi.dylib')
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--model', type=Path)
+    source.add_argument('--bundle', type=Path, help='Use the installed high-accuracy Slime.app')
     parser.add_argument('--output', type=Path, default=OUTPUT)
     args = parser.parse_args()
     if args.baseline and args.baseline_measurements:
@@ -166,13 +169,16 @@ def main():
         parser.error('--measure-only runs one Slime library, independently of Apple')
     if args.measurements and args.model:
         parser.error('Apply --model when measuring, not when reading results')
+    if args.bundle and (args.model or args.measurements or args.baseline):
+        parser.error('--bundle takes its own model and library. Use --baseline-measurements for comparisons.')
     inputs = cases(args.suite)
     args.output.mkdir(parents=True, exist_ok=True)
     OUTPUT.mkdir(parents=True, exist_ok=True)
     cache = OUTPUT / f'apple-sentences-{args.suite}.json'
     request = [[k, ''] for k, _, _ in inputs]
     if args.measure_only:
-        return measure(inputs, Slime(args.library, args.model), args.output / f'{args.suite}-slime.tsv')
+        engine = Slime.installed(args.bundle) if args.bundle else Slime(args.library, args.model)
+        return measure(inputs, engine, args.output / f'{args.suite}-slime.tsv')
     if args.capture_apple:
         capture(request, cache)
     if not args.slime_only:
@@ -185,7 +191,7 @@ def main():
         if path:
             engines[label] = read_measurements(inputs, path)
         elif library:
-            engine = Slime(library, args.model)
+            engine = Slime.installed(args.bundle) if args.bundle else Slime(library, args.model)
             engines[label] = [engine.replay(keys) for keys, _, _ in inputs]
     rows = []
     for i, (keys, reading, expected) in enumerate(inputs):

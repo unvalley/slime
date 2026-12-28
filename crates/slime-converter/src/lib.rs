@@ -2696,6 +2696,26 @@ impl Dictionary {
         continuations::rank(compact::continuations(prefix), lead)
     }
 
+    /// Rare fragments and productive verb stems are often the beginning
+    /// of a loanword. Require a frequent, independent noun as the base.
+    #[must_use]
+    pub fn loanword_base_score(&self, lead: &str, reading: &str, word: &str) -> Option<i32> {
+        let mut independent = false;
+        self.for_each_exact(reading, |entry| {
+            independent |=
+                entry.surface == word && entry.left_id == 1851 && entry.word_cost <= 4700;
+        });
+        if !independent {
+            return None;
+        }
+        continuations::relevance(lead, word).filter(|&s| s >= 180)
+    }
+
+    #[must_use]
+    pub fn supports_extension(lead: &str, word: &str, minimum: i32) -> bool {
+        continuations::relevance(lead, word).is_some_and(|s| s >= minimum)
+    }
+
     /// Protect a complete noun with a strong contextual match. A short
     /// head (犬の) has no vector, so require a literal continuation when
     /// the prefix already has a whole-word extension (散歩 → 散歩道).

@@ -7293,6 +7293,22 @@ impl SlimeEngine {
             return;
         }
         let mut words = self.dictionary.noun_continuations(suffix, &lead);
+        // A complete loanword can also start an unrelated longer one.
+        // Only offer such extensions when they fit the context at least
+        // as well as the word already visible (電車のホーム).
+        if let Some(tail) = self
+            .live_preview
+            .as_ref()
+            .and_then(|p| p.surface.strip_prefix(&lead))
+            .filter(|t| t.chars().all(is_katakana_character))
+            && let Some(strength) = self.dictionary.loanword_base_score(&lead, suffix, tail)
+        {
+            let supported = |word: &str| {
+                !word.starts_with(tail) || Dictionary::supports_extension(&lead, word, strength)
+            };
+            words.retain(|&(_, word)| supported(word));
+            suggestions.retain(|s| supported(&s[lead.len()..]));
+        }
         let protected_tail = self
             .live_preview
             .as_ref()
@@ -7313,48 +7329,59 @@ impl SlimeEngine {
             });
 
         words.retain(|&(_, word)| protected_tail.is_none_or(|tail| word.starts_with(tail)));
-        let mut ranked = Vec::with_capacity(3);
-        for &(_, word) in &words {
-            push_unique(&mut ranked, joined_live_surface(&lead, word));
-        }
         if let Some(tail) = protected_tail {
             suggestions.retain(|s| s[lead.len()..].starts_with(tail));
         }
-        if ranked.is_empty() {
+        self.merge_noun_completions(&words, &lead, suffix, suggestions);
+    }
+
+    fn merge_noun_completions(
+        &self,
+        words: &[(&str, &str)],
+        lead: &str,
+        suffix: &str,
+        suggestions: &mut Vec<String>,
+    ) {
+        if words.is_empty() {
             return;
         }
-        // Preserve the established spelling for homophones and close
-        // loanword variants, including optional long vowels. Distinct
-        // extensions should still benefit from the context score.
-        if let Some(first) = suggestions.first()
-            && let Some(index) = ranked.iter().position(|s| s == first)
-            && index > 0
-        {
-            let (old_reading, old) = words[index];
-            let (new_reading, new) = words[0];
-            let loanword_variants = old.chars().all(is_katakana_character)
-                && new.chars().all(is_katakana_character)
-                && (old_reading.len() == new_reading.len()
-                    || new.strip_suffix('ー') == Some(old)
-                    || old.starts_with(new));
-            if old_reading == new_reading
-                || loanword_variants
-                || (new_reading.len() == suffix.len() + 'あ'.len_utf8()
-                    && old_reading.len() > new_reading.len())
-                || old.chars().eq(new.chars().filter(|&c| c != '・'))
-            {
-                ranked[..=index].rotate_right(1);
-            }
+        let mut ranked = Vec::with_capacity(3);
+        for &(_, word) in words {
+            push_unique(&mut ranked, joined_live_surface(lead, word));
         }
-        if ranked.first() == suggestions.first()
-            || (ranked.len() == 1
+        let keep_first = suggestions.first().is_some_and(|first| {
+            let original = &first[lead.len()..];
+            let (reading, word) = words[0];
+            let extra = reading.len() - suffix.len();
+            // The frequency filter may have omitted a legitimate homophone.
+            if extra == 'あ'.len_utf8() && self.dictionary.has_exact_entry(reading, original) {
+                return true;
+            }
+            if words.len() == 1
                 && suggestions.len() == 1
-                && ranked[0][lead.len()..].chars().next()
-                    == suggestions[0][lead.len()..].chars().next())
-        {
+                && word.chars().next() == original.chars().next()
+            {
+                return true;
+            }
+            if let Some(&(old_reading, _)) = words.iter().find(|&&(_, w)| w == original) {
+                return prefer_original_completion(old_reading, original, reading, word, extra);
+            }
+            false
+        });
+        if keep_first {
             extend_unique(suggestions, ranked.iter().map(String::as_str));
             suggestions.truncate(3);
         } else {
+            // Reserve room for existing continuations instead of filling
+            // the whole panel with transliterations of the same word.
+            if suggestions.len() >= 2
+                && ranked.len() == 2
+                && words[0].1.chars().all(is_katakana_character)
+                && words[1].1.chars().all(is_katakana_character)
+                && !suggestions.iter().any(|s| ranked.contains(s))
+            {
+                ranked.truncate(1);
+            }
             extend_unique(&mut ranked, suggestions.iter().map(String::as_str));
             ranked.truncate(3);
             *suggestions = ranked;
@@ -8826,6 +8853,28 @@ fn select_candidate_corrections(
         }
     }
     selected
+}
+
+// Preserve the existing spelling for homophones and close loanword
+// variants. A speculative long completion should not displace a more
+// economical loanword, especially for dense prefixes like インタ.
+fn prefer_original_completion(
+    old_reading: &str,
+    old: &str,
+    reading: &str,
+    word: &str,
+    extra: usize,
+) -> bool {
+    let loanword_variants = old.chars().all(is_katakana_character)
+        && word.chars().all(is_katakana_character)
+        && (old_reading.len() == reading.len()
+            || extra > 3 * 'あ'.len_utf8()
+            || word.strip_suffix('ー') == Some(old)
+            || old.starts_with(word));
+    old_reading == reading
+        || loanword_variants
+        || (extra == 'あ'.len_utf8() && old_reading.len() > reading.len())
+        || old.chars().eq(word.chars().filter(|&c| c != '・'))
 }
 
 fn push_unique(values: &mut Vec<String>, value: String) {
@@ -11672,6 +11721,38 @@ mod tests {
                 .iter()
                 .any(|s| s.ends_with("予約明細"))
         );
+    }
+
+    #[test]
+    fn noun_completion_merge_keeps_homophones_and_diverse_extensions() {
+        let engine = SlimeEngine::bundled();
+        let mut homophones = vec!["地域の難局".to_owned()];
+        engine.merge_noun_completions(
+            &[("なんきょく", "南極")],
+            "地域の",
+            "なんきょ",
+            &mut homophones,
+        );
+        assert_eq!(homophones, ["地域の難局", "地域の南極"]);
+
+        let mut variants = vec!["次のランデス".to_owned(), "次のランディング".to_owned()];
+        engine.merge_noun_completions(
+            &[("らんでぶー", "ランデブー"), ("らんでゔー", "ランデヴー")],
+            "次の",
+            "らんで",
+            &mut variants,
+        );
+        assert_eq!(
+            variants,
+            ["次のランデブー", "次のランデス", "次のランディング"]
+        );
+        assert!(super::prefer_original_completion(
+            "いんたびゅー",
+            "インタビュー",
+            "いんたーねっと",
+            "インターネット",
+            4 * 'あ'.len_utf8()
+        ));
     }
 
     #[test]

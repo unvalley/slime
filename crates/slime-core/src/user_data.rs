@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ const MIN_COMPLETION_REMAINING_CHARS: usize = 2;
 const MIN_ESTABLISHED_HISTORY_COUNT: u32 = 5;
 const MIN_ESTABLISHED_CONTEXT_COUNT: u32 = MIN_ESTABLISHED_HISTORY_COUNT;
 const MIN_CONTEXT_USE_COUNT: u32 = 2;
+const MIN_LIVE_PHRASE_USE_COUNT: u32 = 2;
 const MIN_COMPLETION_USE_COUNT: u32 = MIN_ESTABLISHED_HISTORY_COUNT;
 const MAX_HISTORY_READING_CHARS: usize = 64;
 const MAX_HISTORY_SURFACE_CHARS: usize = 128;
@@ -140,6 +142,24 @@ impl UserData {
         self.directory.as_deref()
     }
 
+    /// Conservative guard for a worker scope crossing a previously fixed edge.
+    /// A registered or learned reading anywhere in that scope must retain the
+    /// existing personalization path. This query allocates nothing and does no I/O.
+    pub(crate) fn has_personalization_in_reading(
+        &self,
+        reading: &str,
+        include_history: bool,
+    ) -> bool {
+        let overlaps = |key: &str| !key.is_empty() && reading.contains(key);
+        self.dictionary.iter().any(|entry| overlaps(&entry.reading))
+            || (include_history
+                && (self.history.iter().any(|entry| {
+                    overlaps(&entry.reading) && is_useful_history(&entry.reading, &entry.surface)
+                }) || self.context_history.iter().any(|entry| {
+                    entry.count >= MIN_LIVE_PHRASE_USE_COUNT && overlaps(&entry.reading)
+                })))
+    }
+
     pub fn exact_dictionary_surfaces(&self, reading: &str) -> impl Iterator<Item = &str> {
         self.dictionary
             .iter()
@@ -162,7 +182,7 @@ impl UserData {
                     && entry.previous_surface == previous_surface
                     && entry.reading == reading
                     && entry.count >= MIN_CONTEXT_USE_COUNT
-                    && is_useful_history(&entry.reading, &entry.surface)
+                    && is_useful_context_anchor(&entry.reading, &entry.surface)
             })
             .collect();
         sort_context_history(&mut entries);
@@ -186,12 +206,12 @@ impl UserData {
             .context_history
             .iter()
             .filter(|entry| {
-                entry.previous_surface.chars().count() >= 2
-                    && external_surface.ends_with(&entry.previous_surface)
-                    && entry.reading == reading
+                entry.reading == reading
                     && entry.count >= MIN_CONTEXT_USE_COUNT
+                    && external_surface.ends_with(&entry.previous_surface)
+                    && entry.previous_surface.chars().count() >= 2
                     && is_useful_context_anchor(&entry.previous_reading, &entry.previous_surface)
-                    && is_useful_history(&entry.reading, &entry.surface)
+                    && is_useful_context_anchor(&entry.reading, &entry.surface)
             })
             .collect();
         sort_context_history(&mut entries);
@@ -297,6 +317,28 @@ impl UserData {
     pub fn exact_history_surfaces(&self, reading: &str) -> Vec<&str> {
         let (established, transient) = self.exact_history_surfaces_by_strength(reading);
         established.into_iter().chain(transient).collect()
+    }
+
+    /// Returns repeatedly selected exact phrases that are safe to consider for
+    /// personalized live conversion.
+    ///
+    /// A single selection is deliberately insufficient: explicit conversion
+    /// history can be context-specific, while live conversion changes marked
+    /// text without asking. The live-conversion layer applies additional
+    /// reading-length, candidate-recall, and cost-gap gates before using these
+    /// surfaces.
+    #[must_use]
+    pub(crate) fn repeated_live_phrase_surface(&self, reading: &str) -> Option<&str> {
+        let preferred_surface = self.preferred_history_surface(reading);
+        self.history
+            .iter()
+            .filter(|entry| {
+                entry.reading == reading
+                    && entry.count >= MIN_LIVE_PHRASE_USE_COUNT
+                    && is_useful_history(&entry.reading, &entry.surface)
+            })
+            .min_by(|left, right| compare_history(left, right, preferred_surface))
+            .map(|entry| entry.surface.as_str())
     }
 
     #[must_use]
@@ -419,11 +461,12 @@ impl UserData {
             .history
             .iter()
             .filter(|entry| {
-                is_useful_history(&entry.reading, &entry.surface)
-                    && entry.count >= MIN_COMPLETION_USE_COUNT
+                // Cheap rejections first: this scans every entry per key.
+                entry.count >= MIN_COMPLETION_USE_COUNT
                     && entry.reading.starts_with(prefix)
                     && entry.reading.chars().count().saturating_sub(prefix_length)
                         >= MIN_COMPLETION_REMAINING_CHARS
+                    && is_useful_history(&entry.reading, &entry.surface)
             })
             .collect();
         sort_completions(&mut entries);
@@ -445,11 +488,11 @@ impl UserData {
             .history
             .iter()
             .filter(|entry| {
-                is_useful_history(&entry.reading, &entry.surface)
+                entry.surface == surface
                     && entry.count >= MIN_COMPLETION_USE_COUNT
                     && entry.reading.starts_with(prefix)
                     && entry.reading != prefix
-                    && entry.surface == surface
+                    && is_useful_history(&entry.reading, &entry.surface)
             })
             .collect();
         sort_completions(&mut entries);
@@ -488,12 +531,12 @@ impl UserData {
             return;
         }
 
+        // The written history already merges this record with any concurrent
+        // change, so there is nothing to read back.
         let path = directory.join(HISTORY_FILE);
-        let history_saved = write_history_optimistically(&path, reading, surface, now).is_ok();
-        if history_saved
-            && let Ok(Some(bytes)) = read_optional(&path)
-            && let Ok(history) = parse_history(&bytes)
-        {
+        let saved_history = write_history_optimistically(&path, reading, surface, now).ok();
+        let history_saved = saved_history.is_some();
+        if let Some(history) = saved_history {
             self.history = history;
         }
         if history_saved
@@ -501,10 +544,8 @@ impl UserData {
             && self.history_preferences_are_writable
         {
             let path = directory.join(HISTORY_PREFERENCES_FILE);
-            if write_history_preference_optimistically(&path, reading, &preferred_surface, now)
-                .is_ok()
-                && let Ok(Some(bytes)) = read_optional(&path)
-                && let Ok(preferences) = parse_history_preferences(&bytes)
+            if let Ok(preferences) =
+                write_history_preference_optimistically(&path, reading, &preferred_surface, now)
             {
                 self.history_preferences = preferences;
             }
@@ -533,7 +574,7 @@ impl UserData {
             .into_iter()
             .filter(|(previous_reading, previous_surface, reading, surface)| {
                 is_useful_context_anchor(previous_reading, previous_surface)
-                    && is_useful_history(reading, surface)
+                    && is_useful_context_anchor(reading, surface)
             })
             .map(|(previous_reading, previous_surface, reading, surface)| {
                 (
@@ -579,10 +620,7 @@ impl UserData {
         }
 
         let path = directory.join(CONTEXT_HISTORY_FILE);
-        if write_context_history_optimistically(&path, &contexts, wall_clock).is_ok()
-            && let Ok(Some(bytes)) = read_optional(&path)
-            && let Ok(history) = parse_context_history(&bytes)
-        {
+        if let Ok(history) = write_context_history_optimistically(&path, &contexts, wall_clock) {
             self.context_history = history;
         }
     }
@@ -599,14 +637,22 @@ fn sort_completions(entries: &mut Vec<&HistoryEntry>) {
 }
 
 fn sort_history(entries: &mut Vec<&HistoryEntry>, preferred_surface: Option<&str>) {
-    entries.sort_unstable_by(|left, right| {
-        (preferred_surface == Some(right.surface.as_str()))
-            .cmp(&(preferred_surface == Some(left.surface.as_str())))
-            .then_with(|| history_strength(right).cmp(&history_strength(left)))
-            .then_with(|| right.last_used.cmp(&left.last_used))
-            .then_with(|| right.count.cmp(&left.count))
-            .then_with(|| left.surface.cmp(&right.surface))
-    });
+    entries.sort_unstable_by(|left, right| compare_history(left, right, preferred_surface));
+}
+
+/// Orders a confirmed preference first, then established, recent, and
+/// frequent entries.
+fn compare_history(
+    left: &HistoryEntry,
+    right: &HistoryEntry,
+    preferred_surface: Option<&str>,
+) -> std::cmp::Ordering {
+    (preferred_surface == Some(right.surface.as_str()))
+        .cmp(&(preferred_surface == Some(left.surface.as_str())))
+        .then_with(|| history_strength(right).cmp(&history_strength(left)))
+        .then_with(|| right.last_used.cmp(&left.last_used))
+        .then_with(|| right.count.cmp(&left.count))
+        .then_with(|| left.surface.cmp(&right.surface))
 }
 
 fn sort_context_history(entries: &mut Vec<&ContextHistoryEntry>) {
@@ -782,37 +828,31 @@ fn next_context_last_used(history: &[ContextHistoryEntry], wall_clock: u64) -> u
         })
 }
 
+/// Keeps useful, then recent entries. Keys are computed once per entry:
+/// `is_useful_history` walks both strings, which dominated a comparator-based
+/// sort of a full history on every commit.
 fn trim_history(history: &mut Vec<HistoryEntry>) {
-    history.sort_unstable_by(|left, right| {
-        is_useful_history(&right.reading, &right.surface)
-            .cmp(&is_useful_history(&left.reading, &left.surface))
-            .then_with(|| {
-                right
-                    .last_used
-                    .cmp(&left.last_used)
-                    .then_with(|| right.count.cmp(&left.count))
-            })
+    history.sort_by_cached_key(|entry| {
+        (
+            Reverse(is_useful_history(&entry.reading, &entry.surface)),
+            Reverse(entry.last_used),
+            Reverse(entry.count),
+        )
     });
     history.truncate(MAX_HISTORY_ENTRIES);
 }
 
 fn trim_context_history(history: &mut Vec<ContextHistoryEntry>) {
-    history.sort_unstable_by(|left, right| {
-        is_useful_context_anchor(&right.previous_reading, &right.previous_surface)
-            .cmp(&is_useful_context_anchor(
-                &left.previous_reading,
-                &left.previous_surface,
-            ))
-            .then_with(|| {
-                is_useful_history(&right.reading, &right.surface)
-                    .cmp(&is_useful_history(&left.reading, &left.surface))
-            })
-            .then_with(|| {
-                right
-                    .last_used
-                    .cmp(&left.last_used)
-                    .then_with(|| right.count.cmp(&left.count))
-            })
+    history.sort_by_cached_key(|entry| {
+        (
+            Reverse(is_useful_context_anchor(
+                &entry.previous_reading,
+                &entry.previous_surface,
+            )),
+            Reverse(is_useful_context_anchor(&entry.reading, &entry.surface)),
+            Reverse(entry.last_used),
+            Reverse(entry.count),
+        )
     });
     history.truncate(MAX_CONTEXT_HISTORY_ENTRIES);
 }
@@ -828,10 +868,10 @@ pub(crate) fn is_useful_history(reading: &str, surface: &str) -> bool {
             .any(|character| matches!(character, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
 }
 
-/// A committed word may be valuable as the left side of a context edge even
-/// when it is too short to retain as a global conversion preference. The
-/// selected surface disambiguates the anchor, while equality and script checks
-/// continue to reject literal kana, punctuation, and raw ASCII input.
+/// A committed word can be either end of a repeated context edge even when
+/// it is too short to retain as a global conversion preference. Contextual
+/// lookup still requires a matching anchor and repeated observations; equality
+/// and script checks reject literal kana, punctuation, and raw ASCII input.
 pub(crate) fn is_useful_context_anchor(reading: &str, surface: &str) -> bool {
     let reading_length = reading.chars().count();
     let surface_length = surface.chars().count();
@@ -1001,12 +1041,14 @@ fn serialize_context_history(history: &[ContextHistoryEntry]) -> Vec<u8> {
     output.into_bytes()
 }
 
+/// Merges one record into the file's current history and returns what was
+/// written.
 fn write_history_optimistically(
     path: &Path,
     reading: &str,
     surface: &str,
     last_used: u64,
-) -> io::Result<()> {
+) -> io::Result<Vec<HistoryEntry>> {
     for _ in 0..3 {
         let base = read_optional(path)?;
         let mut history = match base.as_deref() {
@@ -1019,7 +1061,7 @@ fn write_history_optimistically(
         trim_history(&mut history);
         let proposed = serialize_history(&history);
         if atomic_replace_if_unchanged(path, base.as_deref(), &proposed)? {
-            return Ok(());
+            return Ok(history);
         }
     }
     Err(io::Error::new(
@@ -1033,7 +1075,7 @@ fn write_history_preference_optimistically(
     reading: &str,
     surface: &str,
     last_used: u64,
-) -> io::Result<()> {
+) -> io::Result<Vec<HistoryPreferenceEntry>> {
     for _ in 0..3 {
         let base = read_optional(path)?;
         let mut preferences = match base.as_deref() {
@@ -1051,7 +1093,7 @@ fn write_history_preference_optimistically(
         trim_history_preferences(&mut preferences);
         let proposed = serialize_history_preferences(&preferences);
         if atomic_replace_if_unchanged(path, base.as_deref(), &proposed)? {
-            return Ok(());
+            return Ok(preferences);
         }
     }
     Err(io::Error::new(
@@ -1064,7 +1106,7 @@ fn write_context_history_optimistically(
     path: &Path,
     contexts: &[(String, String, String, String)],
     last_used: u64,
-) -> io::Result<()> {
+) -> io::Result<Vec<ContextHistoryEntry>> {
     for _ in 0..3 {
         let base = read_optional(path)?;
         let mut history = match base.as_deref() {
@@ -1087,7 +1129,7 @@ fn write_context_history_optimistically(
         trim_context_history(&mut history);
         let proposed = serialize_context_history(&history);
         if atomic_replace_if_unchanged(path, base.as_deref(), &proposed)? {
-            return Ok(());
+            return Ok(history);
         }
     }
     Err(io::Error::new(
@@ -1153,6 +1195,74 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn boundary_scope_protection_respects_registration_and_history_settings() {
+        let mut data = UserData::default();
+        data.dictionary.push(super::UserDictionaryEntry {
+            reading: "もうけ".to_owned(),
+            surface: "儲け".to_owned(),
+        });
+        assert!(data.has_personalization_in_reading("もうける", false));
+        assert!(!data.has_personalization_in_reading("とおす", true));
+        data.record("とおす", "通す");
+        assert!(!data.has_personalization_in_reading("とおす", false));
+        assert!(data.has_personalization_in_reading("みずをとおす", true));
+        data.record_context("しょくじ", "食事", "はし", "箸");
+        data.record_context("しょくじ", "食事", "はし", "箸");
+        assert!(data.has_personalization_in_reading("はしをつかう", true));
+        assert!(!data.has_personalization_in_reading("はしをつかう", false));
+    }
+
+    #[test]
+    fn short_context_targets_still_reject_literal_and_non_japanese_readings() {
+        let directory = test_directory("invalid-short-context-target");
+        let mut data = UserData::load(&directory);
+        for (reading, surface) in [
+            ("", "箸"),
+            ("は", ""),
+            ("はし", "はし"),
+            ("1", "一"),
+            ("x", "X"),
+        ] {
+            data.record_context("しょくじ", "食事", reading, surface);
+        }
+        assert!(!directory.join("context_history.tsv").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn short_target_requires_repeated_matching_context_and_survives_reload() {
+        let directory = test_directory("short-context-target");
+        let mut data = UserData::load(&directory);
+        data.record("はし", "箸");
+        data.record_context("しょくじ", "食事", "はし", "箸");
+        assert_eq!(
+            data.contextual_history_surfaces("しょくじ", "食事", "はし"),
+            [] as [&str; 0]
+        );
+        data.record_context("しょくじ", "食事", "はし", "箸");
+        let reloaded = UserData::load(&directory);
+        assert_eq!(
+            reloaded.contextual_history_surfaces("しょくじ", "食事", "はし"),
+            ["箸"]
+        );
+        assert_eq!(
+            reloaded.contextual_history_surfaces_for_external_surface("今日の食事", "はし"),
+            ["箸"]
+        );
+        assert_eq!(
+            reloaded.contextual_history_surfaces("どうろ", "道路", "はし"),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            reloaded.contextual_history_surfaces_for_external_surface("道路", "はし"),
+            [] as [&str; 0]
+        );
+        assert_eq!(reloaded.exact_history_surfaces("はし"), [] as [&str; 0]);
+        assert!(!directory.join("history.tsv").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn test_directory(name: &str) -> PathBuf {
@@ -1217,9 +1327,9 @@ mod tests {
         let mut data = UserData::load(&directory);
 
         data.record_context("ぶんしょう", "文章", "かんじ", "漢字");
-        assert!(
-            data.contextual_history_surfaces("ぶんしょう", "文章", "かんじ")
-                .is_empty()
+        assert_eq!(
+            data.contextual_history_surfaces("ぶんしょう", "文章", "かんじ"),
+            [] as [&str; 0]
         );
 
         data.record_context("ぶんしょう", "文章", "かんじ", "漢字");
@@ -1296,7 +1406,7 @@ mod tests {
         let mut data = UserData::load(&directory);
 
         data.record("へや", "部屋");
-        assert!(data.exact_history_surfaces("へや").is_empty());
+        assert_eq!(data.exact_history_surfaces("へや"), [] as [&str; 0]);
 
         for _ in 0..2 {
             data.record_context("へや", "部屋", "しょうめい", "照明");
@@ -1368,10 +1478,9 @@ mod tests {
             reloaded.contextual_completion_surfaces("ぶんしょう", "文章", "かんじ", 9),
             ["漢字変換"]
         );
-        assert!(
-            reloaded
-                .contextual_completion_surfaces("ぶんしょう", "文章", "かんじへんか", 9)
-                .is_empty()
+        assert_eq!(
+            reloaded.contextual_completion_surfaces("ぶんしょう", "文章", "かんじへんか", 9),
+            [] as [&str; 0]
         );
 
         fs::remove_dir_all(directory).unwrap();
@@ -1562,7 +1671,7 @@ mod tests {
             reloaded.completion_surfaces("ぱ", 5),
             ["パソコン", "パフォーマンス"]
         );
-        assert!(reloaded.exact_history_surfaces("ぱ").is_empty());
+        assert_eq!(reloaded.exact_history_surfaces("ぱ"), [] as [&str; 0]);
         let history = fs::read_to_string(directory.join("history.tsv")).unwrap();
         assert!(history.contains("ぱそこん\tパソコン\t6\t"));
 
@@ -1620,9 +1729,9 @@ mod tests {
         .unwrap();
 
         let data = UserData::load(&directory);
-        assert!(data.exact_history_surfaces("に").is_empty());
-        assert!(data.exact_history_surfaces("かな").is_empty());
-        assert!(data.exact_history_surfaces("nihon").is_empty());
+        assert_eq!(data.exact_history_surfaces("に"), [] as [&str; 0]);
+        assert_eq!(data.exact_history_surfaces("かな"), [] as [&str; 0]);
+        assert_eq!(data.exact_history_surfaces("nihon"), [] as [&str; 0]);
         assert_eq!(data.exact_history_surfaces("にほん"), ["日本"]);
         assert_eq!(data.completion_surfaces("に", 5), ["日本"]);
 
@@ -1640,8 +1749,11 @@ mod tests {
         data.record("ながすぎるひょうき", &long_surface);
 
         assert!(!directory.join("history.tsv").exists());
-        assert!(data.completion_surfaces("ああ", 5).is_empty());
-        assert!(data.exact_history_surfaces("ながすぎるひょうき").is_empty());
+        assert_eq!(data.completion_surfaces("ああ", 5), [] as [String; 0]);
+        assert_eq!(
+            data.exact_history_surfaces("ながすぎるひょうき"),
+            [] as [&str; 0]
+        );
 
         fs::remove_dir_all(directory).unwrap();
     }

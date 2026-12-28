@@ -45,7 +45,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
         );
     } else {
         println!(
-            "items={} steps={} final-accuracy={:.4} numeric-items={} rewrite-events={} rollback-items={} rollback-characters={} kana-reversion-items={} sealable-rewrite-items={} latency-p95-ms={:.3}",
+            "items={} steps={} final-accuracy={:.4} numeric-items={} rewrite-events={} rollback-items={} rollback-characters={} rewritten-kanji-katakana={} kana-reversion-items={} sealable-rewrite-items={} latency-p95-ms={:.3}",
             report.items,
             report.steps,
             report.final_accuracy,
@@ -53,6 +53,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), String> {
             report.rewrite_events,
             report.rollback_items,
             report.rollback_characters,
+            report.rewritten_kanji_katakana,
             report.kana_reversion_items,
             report.sealable_rewrite_items,
             report.latency_ms.p95,
@@ -170,6 +171,7 @@ struct Report {
     rollback_items: usize,
     rollback_events: usize,
     rollback_characters: usize,
+    rewritten_kanji_katakana: usize,
     kana_reversion_items: usize,
     kana_reversion_events: usize,
     sealable_rewrite_items: usize,
@@ -197,6 +199,7 @@ struct ItemFailure {
     rewrite_characters: usize,
     rollback_events: usize,
     rollback_characters: usize,
+    rewritten_kanji_katakana: usize,
     kana_reversion_events: usize,
     sealable_rewrite_events: usize,
     transitions: Vec<Transition>,
@@ -227,6 +230,7 @@ struct ItemMetrics {
     rewrite_characters: usize,
     rollback_events: usize,
     rollback_characters: usize,
+    rewritten_kanji_katakana: usize,
     kana_reversion_events: usize,
     sealable_rewrite_events: usize,
     transitions: Vec<Transition>,
@@ -242,6 +246,7 @@ fn evaluate(items: &[EvaluationItem], options: &Options) -> Report {
     let mut rollback_items = 0_usize;
     let mut rollback_events = 0_usize;
     let mut rollback_characters = 0_usize;
+    let mut rewritten_kanji_katakana = 0_usize;
     let mut kana_reversion_items = 0_usize;
     let mut kana_reversion_events = 0_usize;
     let mut sealable_rewrite_items = 0_usize;
@@ -266,6 +271,8 @@ fn evaluate(items: &[EvaluationItem], options: &Options) -> Report {
         rollback_items += usize::from(metrics.rollback_events > 0);
         rollback_events = rollback_events.saturating_add(metrics.rollback_events);
         rollback_characters = rollback_characters.saturating_add(metrics.rollback_characters);
+        rewritten_kanji_katakana =
+            rewritten_kanji_katakana.saturating_add(metrics.rewritten_kanji_katakana);
         kana_reversion_items += usize::from(metrics.kana_reversion_events > 0);
         kana_reversion_events = kana_reversion_events.saturating_add(metrics.kana_reversion_events);
         sealable_rewrite_items += usize::from(metrics.sealable_rewrite_events > 0);
@@ -287,6 +294,7 @@ fn evaluate(items: &[EvaluationItem], options: &Options) -> Report {
                 rewrite_characters: metrics.rewrite_characters,
                 rollback_events: metrics.rollback_events,
                 rollback_characters: metrics.rollback_characters,
+                rewritten_kanji_katakana: metrics.rewritten_kanji_katakana,
                 kana_reversion_events: metrics.kana_reversion_events,
                 sealable_rewrite_events: metrics.sealable_rewrite_events,
                 transitions: metrics.transitions,
@@ -305,6 +313,7 @@ fn evaluate(items: &[EvaluationItem], options: &Options) -> Report {
         rollback_items,
         rollback_events,
         rollback_characters,
+        rewritten_kanji_katakana,
         kana_reversion_items,
         kana_reversion_events,
         sealable_rewrite_items,
@@ -379,6 +388,16 @@ fn classify_transition(
     if converted_rollback {
         metrics.rollback_events = metrics.rollback_events.saturating_add(1);
         metrics.rollback_characters = metrics.rollback_characters.saturating_add(rewritten);
+        // A pending consonant resolving after a converted word (日本g →
+        // 日本語) changes preedit without disturbing any converted letters.
+        let replaced = previous_preedit
+            .chars()
+            .rev()
+            .take(rewritten)
+            .filter(|&c| is_kanji(c) || is_katakana_letter(c))
+            .count();
+        metrics.rewritten_kanji_katakana =
+            metrics.rewritten_kanji_katakana.saturating_add(replaced);
     }
 
     let kana_reversion = contains_converted_surface(previous_preedit) && preedit == input_prefix;
@@ -407,16 +426,12 @@ fn contains_numeric(value: &str) -> bool {
         .any(|character| character.is_ascii_digit() || matches!(character, '０'..='９'))
 }
 
-fn contains_converted_character(value: &str) -> bool {
-    value
-        .chars()
-        .any(|character| matches!(character, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'))
+fn is_kanji(character: char) -> bool {
+    matches!(character, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
 }
 
 fn contains_converted_surface(value: &str) -> bool {
-    contains_converted_character(value)
-        || contains_numeric(value)
-        || value.chars().any(is_katakana_letter)
+    value.chars().any(is_kanji) || contains_numeric(value) || value.chars().any(is_katakana_letter)
 }
 
 fn is_katakana_letter(character: char) -> bool {
@@ -506,6 +521,22 @@ mod tests {
         assert_eq!(metrics.rewrite_events, 1);
         assert_eq!(metrics.rollback_events, 1);
         assert_eq!(metrics.rollback_characters, 2);
+        assert_eq!(metrics.rewritten_kanji_katakana, 2);
+    }
+
+    #[test]
+    fn counts_only_displaced_kanji_and_katakana_inside_a_rewrite() {
+        let mut metrics = ItemMetrics::default();
+        classify_transition("nihongo", "日本g", "日本語", None, &mut metrics);
+        assert_eq!(metrics.rewritten_kanji_katakana, 0);
+        classify_transition(
+            "にほんごにゅう",
+            "日本語ニュ",
+            "日本語入",
+            None,
+            &mut metrics,
+        );
+        assert_eq!(metrics.rewritten_kanji_katakana, 2);
     }
 
     #[test]

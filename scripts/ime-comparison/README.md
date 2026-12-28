@@ -141,3 +141,23 @@ python3 "$s/predictions.py" --bundle "$app" --previous target/before.jsonl --out
 ```
 
 補完は GSD dev/test と PUD の文中名詞と単独名詞の計1,107件。読みの末尾2文字を除いたローマ字入力1,106通りを両者で共有する。Apple の採取は約20分。最後のキーから400ミリ秒待ち、Tab ごとに25ミリ秒待って本文に現れる文字列を最大3件記録する。初期値または同じ候補に戻ると打ち切る。通常変換が混ざる可能性があり、候補ウィンドウ内の全項目を取得する方法とは結果が異なる。Slime は表示候補の先頭3件を取り、Tab で第1候補が確定することも確認する。候補なしも分母に含め、完全一致で採点する。旧版の正解を1件でも失うと比較コマンドは失敗する。
+
+## 文中の名詞補完用データを組み込む
+
+追加の頻度表と単語ベクトルはローカルで作る。データを指定しないビルドでは従来の補完を使う。データと同じフォルダに配布条件と出典を置く。macOS アプリを作るときはこれらも同梱する。生成物と元データはリポジトリには追加しない。
+
+```sh
+data="$PWD/target/completion-data"
+mkdir -p "$data"
+curl -fsSL https://sudachi.s3-ap-northeast-1.amazonaws.com/chive/chive-1.3-mc90.tar.gz -o "$data/chive.tar.gz"
+curl -fsSL https://raw.githubusercontent.com/rspeer/wordfreq/master/NOTICE.md -o "$data/NOTICE.md"
+curl -fsSL https://creativecommons.org/licenses/by-sa/4.0/legalcode.txt -o "$data/CC-BY-SA-4.0.txt"
+uv run --no-project --python 3.12 --with wordfreq==3.1.1 --with numpy==2.5.5 python scripts/prepare-completions.py "$data"
+export SLIME_COMPLETION_FREQUENCIES="$data/ja.tsv"
+export SLIME_COMPLETION_VECTORS="$data/vectors.bin"
+cargo test --workspace
+# 高精度モデルとライセンスを指定してから、同じ環境でビルド
+SLIME_NEURAL_PROFILE=high-accuracy bash scripts/build-macos.sh
+```
+
+[chiVe](https://github.com/WorksApplications/chiVe) は 1.3 mc90 の圧縮ファイルのハッシュを検証し、同梱辞書にもある語のベクトルを4ビットに量子化する。[wordfreq](https://github.com/rspeer/wordfreq/blob/master/NOTICE.md) の日本語頻度から作った索引データには CC BY-SA 4.0 が適用される。入力時の通信は不要。

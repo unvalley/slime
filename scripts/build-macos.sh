@@ -146,6 +146,17 @@ cp "$workspace_dir/platforms/macos/Resources/PkgInfo" "$contents_dir/PkgInfo"
 # The Mozc-derived dictionary notices must accompany binary redistributions.
 cp "$workspace_dir/crates/slime-converter/data/MOZC_DICTIONARY_LICENSE.txt" "$resources_dir/"
 cp "$workspace_dir/LICENSE" "$resources_dir/LICENSE.txt"
+if [[ -n "${SLIME_COMPLETION_FREQUENCIES:-}" || -n "${SLIME_COMPLETION_VECTORS:-}" ]]; then
+  cp "$workspace_dir/scripts/ime-comparison/completion-notices.txt" "$resources_dir/"
+  if [[ -n "${SLIME_COMPLETION_FREQUENCIES:-}" ]]; then
+    rank_dir="$(dirname "$SLIME_COMPLETION_FREQUENCIES")"
+    cp "$rank_dir/NOTICE.md" "$resources_dir/wordfreq-NOTICE.md"
+    cp "$rank_dir/CC-BY-SA-4.0.txt" "$resources_dir/"
+  fi
+  if [[ -n "${SLIME_COMPLETION_VECTORS:-}" ]]; then
+    cp "$(dirname "$SLIME_COMPLETION_VECTORS")/chiVe-LICENSE.txt" "$resources_dir/"
+  fi
+fi
 if [[ -n "$neural_model" ]]; then
   cp "$neural_model" "$resources_dir/SlimeNeuralModel.gguf"
   cp "$neural_model_license" "$resources_dir/SlimeNeuralModel-LICENSE.txt"

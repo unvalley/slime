@@ -3,6 +3,7 @@
 
 mod compact;
 mod completion;
+mod continuations;
 mod pronunciation;
 mod ranking;
 mod symbol_candidates;
@@ -2681,6 +2682,49 @@ impl Dictionary {
         verb
     }
 
+    /// Corpus-ranked, complete nouns after a phrase boundary. Never used
+    /// by the conversion lattice or for rewriting an unfinished display.
+    #[must_use]
+    pub fn noun_continuations(
+        &self,
+        prefix: &str,
+        lead: &str,
+    ) -> Vec<(&'static str, &'static str)> {
+        if self.bundled.is_none() {
+            return Vec::new();
+        }
+        continuations::rank(compact::continuations(prefix), lead)
+    }
+
+    /// Protect a complete noun with a strong contextual match. A short
+    /// head (犬の) has no vector, so require a literal continuation when
+    /// the prefix already has a whole-word extension (散歩 → 散歩道).
+    #[must_use]
+    pub fn supported_noun(
+        &self,
+        lead: &str,
+        reading: &str,
+        surface: &str,
+        extends_word: bool,
+    ) -> bool {
+        if self.bundled.is_none() || surface.chars().nth(1).is_none() {
+            return false;
+        }
+        let mut noun = false;
+        self.for_each_exact(reading, |entry| {
+            noun |= entry.surface == surface
+                && matches!(entry.left_id, 1841 | 1851 | 1902 | 1913 | 1929 | 1931)
+                && entry.word_cost <= 4700;
+        });
+        noun && ((extends_word && lead.chars().nth(2).is_none())
+            || continuations::relevance(lead, surface).is_some_and(|score| score >= 350))
+    }
+
+    #[must_use]
+    pub fn has_noun_continuations(&self, prefix: &str) -> bool {
+        self.bundled.is_some() && !compact::continuations(prefix).is_empty()
+    }
+
     /// A single, distinctive continuation for use after a confirmed word boundary.
     #[must_use]
     pub fn short_prediction(&self, prefix: &str) -> Option<(&'static str, &'static str)> {
@@ -2771,6 +2815,59 @@ impl Dictionary {
             found |= entry.surface == surface;
         });
         found
+    }
+
+    /// A demonstrative + dependent noun (こんな + もん), or an adverb
+    /// followed by a colloquial auxiliary (そう + じゃん), is a complete kana phrase.
+    /// Never apply this rule to suffixes of compounds such as 質問が.
+    #[must_use]
+    pub fn colloquial_phrase(&self, reading: &str) -> bool {
+        if !(3 * 'あ'.len_utf8()..=10 * 'あ'.len_utf8()).contains(&reading.len()) {
+            return false;
+        }
+        // Colloquial forms of する and the copula take sentence-final
+        // particles as a unit. Match the whole utterance, never the tail
+        // of a verb like 貸してる or an unrelated noun like 同寸.
+        let base = reading
+            .strip_suffix("よね")
+            .or_else(|| reading.strip_suffix(['よ', 'ね', 'な', 'の', 'か']))
+            .unwrap_or(reading);
+        if matches!(
+            base,
+            "だ" | "です" | "してる" | "してた" | "してない" | "してたん"
+        ) && (base != reading || base.starts_with("して"))
+        {
+            return true;
+        }
+        for adverb in ["こう", "そう", "どう", "ああ"] {
+            if let Some(verb) = base.strip_prefix(adverb)
+                && (matches!(verb, "する" | "してる" | "しよう" | "したら")
+                    || (verb == "すん" && reading.ends_with('の')))
+            {
+                return true;
+            }
+        }
+        let stem = reading
+            .strip_suffix(['が', 'は', 'も', 'を', 'に', 'の', 'だ', 'ね', 'よ'])
+            .unwrap_or(reading);
+        let (head, nominal) = if let Some(head) = stem.strip_suffix("もん") {
+            (head, true)
+        } else if let Some(head) = stem.strip_suffix("じゃん") {
+            (head, false)
+        } else {
+            return false;
+        };
+        let mut supported = false;
+        self.for_each_exact(head, |entry| {
+            supported |= entry.surface == head
+                && entry.word_cost < 3000
+                && if nominal {
+                    matches!(entry.left_id, 2659..=2671)
+                } else {
+                    matches!(entry.left_id, 16..=28 | 1905..=1906 | 1932..=1934)
+                };
+        });
+        supported
     }
 
     /// Filter only the Space menu. The conversion lattice stays intact for

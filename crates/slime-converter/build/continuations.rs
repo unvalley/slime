@@ -1,0 +1,130 @@
+//! Offline noun continuations. Keep lookup independent of the size of
+//! the vocabulary, especially for dense prefixes such as しょう.
+use super::{BTreeMap, Entry, HashMap, Path, env, fs};
+
+pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
+    println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_FREQUENCIES");
+    write_vectors(output);
+    let mut index = fst::MapBuilder::memory();
+    let mut data = String::new();
+    if let Some(path) = env::var_os("SLIME_COMPLETION_FREQUENCIES") {
+        let path = Path::new(&path);
+        println!("cargo::rerun-if-changed={}", path.display());
+        let source = fs::read_to_string(path).expect("read optional word frequencies");
+        let frequencies: HashMap<_, _> = source
+            .lines()
+            .map(|line| {
+                let (word, value) = line.split_once('\t').expect("word and frequency");
+                (
+                    word,
+                    value
+                        .parse::<u16>()
+                        .expect("frequency in hundredths of log10 per billion"),
+                )
+            })
+            .collect();
+        let mut groups = BTreeMap::<&str, Vec<(i32, &str, &str)>>::new();
+        for (reading, entries) in words {
+            let length = reading.chars().count();
+            if !(4..=17).contains(&length)
+                || !reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
+            {
+                continue;
+            }
+            for entry in entries {
+                let surface = entry.surface.as_str();
+                if !matches!(
+                    entry.left_id,
+                    1841 | 1851 | 1902 | 1909 | 1913 | 1920 | 1924..=1929 | 1931 | 2040
+                ) || surface.chars().nth(1).is_none()
+                    || !surface
+                        .chars()
+                        .any(|c| matches!(c, 'ァ'..='ヺ' | '一'..='鿿'))
+                {
+                    continue;
+                }
+                let Some(&freq) = frequencies.get(surface) else {
+                    continue;
+                };
+                let cost = i32::from(entry.word_cost) - i32::from(freq) * 15;
+                if cost > 3500 {
+                    continue;
+                }
+                for n in 1..=5.min(length - 3) {
+                    let prefix = &reading[..(length - n) * 'あ'.len_utf8()];
+                    // A single extra kana saves little typing. Longer
+                    // predictions need stronger lexical evidence.
+                    let distance = [0, 1600, 0, 1600, 3500, 4800][n];
+                    groups
+                        .entry(prefix)
+                        .or_default()
+                        .push((cost + distance, reading, surface));
+                }
+            }
+        }
+        for (prefix, mut entries) in groups {
+            entries.sort_unstable();
+            let mut emitted = Vec::with_capacity(20);
+            for (score, reading, surface) in entries {
+                if score > 3500 || emitted.len() >= 20 {
+                    break;
+                }
+                if emitted.contains(&surface) {
+                    continue;
+                }
+                if emitted.is_empty() {
+                    index
+                        .insert(prefix, data.len() as u64)
+                        .expect("sorted continuations");
+                } else {
+                    data.push('\t');
+                }
+                emitted.push(surface);
+                data.push_str(&score.to_string());
+                data.push('\t');
+                data.push_str(reading);
+                data.push('\t');
+                data.push_str(surface);
+            }
+            if !emitted.is_empty() {
+                data.push('\n');
+            }
+        }
+    }
+    fs::write(
+        output.join("continuations.fst"),
+        index.into_inner().expect("completion FST"),
+    )
+    .expect("write FST");
+    fs::write(output.join("continuations.tsv"), data).expect("write continuations");
+}
+
+// Word vectors are normalized and quantized offline. The FST contains
+// offsets only, so startup never reads the whole table into the heap.
+fn write_vectors(output: &Path) {
+    println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_VECTORS");
+    let mut index = fst::MapBuilder::memory();
+    let mut data = Vec::new();
+    if let Some(path) = env::var_os("SLIME_COMPLETION_VECTORS") {
+        let path = Path::new(&path);
+        println!("cargo::rerun-if-changed={}", path.display());
+        let bytes = fs::read(path).expect("read completion vectors");
+        let mut rows = bytes.as_slice();
+        while !rows.is_empty() {
+            let len = usize::from(rows[0]);
+            let (word, tail) = rows[1..].split_at(len);
+            let (vector, rest) = tail.split_at(150);
+            index
+                .insert(word, data.len() as u64)
+                .expect("sorted vector keys");
+            data.extend_from_slice(vector);
+            rows = rest;
+        }
+    }
+    fs::write(
+        output.join("word-vectors.fst"),
+        index.into_inner().expect("vector FST"),
+    )
+    .expect("write vector keys");
+    fs::write(output.join("word-vectors.bin"), data).expect("write vectors");
+}

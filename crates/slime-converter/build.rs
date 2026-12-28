@@ -16,6 +16,8 @@
 
 #[path = "src/completion.rs"]
 mod completion;
+#[path = "build/continuations.rs"]
+mod continuations;
 #[path = "build/ordinals.rs"]
 mod ordinals;
 #[path = "build/prediction.rs"]
@@ -46,6 +48,8 @@ fn main() {
     ordinals::add(&mut by_reading);
     println!("cargo::rerun-if-changed=src/completion.rs");
     println!("cargo::rerun-if-changed=build/prediction.rs");
+    println!("cargo::rerun-if-changed=build/continuations.rs");
+    continuations::write(&by_reading, Path::new(&out_dir));
     prediction::write(&by_reading, Path::new(&out_dir));
     let mut prefixes = BTreeSet::new();
     let mut suggestion_prefixes = BTreeSet::new();

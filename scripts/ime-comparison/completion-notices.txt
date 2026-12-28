@@ -1,0 +1,14 @@
+Optional Japanese completion data
+
+Japanese lexical frequencies from wordfreq 3.1.1
+Copyright 2022 Robyn Speer
+https://github.com/rspeer/wordfreq
+Data licensed under CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/
+Slime filters Japanese terms, quantizes their log frequencies, intersects
+them with Mozc, and builds a ranked prefix index. This derived frequency
+data remains under CC BY-SA 4.0. See wordfreq-NOTICE.md and CC-BY-SA-4.0.txt.
+
+chiVe 1.3 mc90, Works Applications Co., Ltd.
+https://github.com/WorksApplications/chiVe
+Slime retains a subset, normalizes the word vectors, and packs signed
+components into four bits each. See chiVe-LICENSE.txt (Apache 2.0).

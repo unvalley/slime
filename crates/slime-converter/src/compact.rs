@@ -47,6 +47,21 @@ impl std::fmt::Debug for CompactDictionary {
     }
 }
 
+pub(crate) fn continuations(prefix: &str) -> &'static str {
+    static INDEX: OnceLock<fst::Map<&'static [u8]>> = OnceLock::new();
+    const DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/continuations.tsv"));
+    let index = INDEX.get_or_init(|| {
+        fst::Map::new(&include_bytes!(concat!(env!("OUT_DIR"), "/continuations.fst"))[..])
+            .expect("word continuation index")
+    });
+    index
+        .get(prefix)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .and_then(|start| DATA.get(start..))
+        .and_then(|tail| tail.split_once('\n'))
+        .map_or("", |(line, _)| line)
+}
+
 impl CompactDictionary {
     pub(crate) fn bundled() -> &'static Self {
         static INSTANCE: OnceLock<CompactDictionary> = OnceLock::new();

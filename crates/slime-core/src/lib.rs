@@ -19,6 +19,7 @@ mod dictionary_packs;
 mod domain_dictionaries;
 mod english_reverse;
 mod live_conversion;
+mod polite_ending;
 mod session_history;
 mod settled_live;
 mod text_transform;
@@ -4149,6 +4150,9 @@ impl SlimeEngine {
 
         let selected = ranked_surfaces.first()?;
         let surface = snapshot.selected_surface_for_application(request, selected)?;
+        if polite_ending::breaks_ending(&self.reading, &snapshot.display_surface, &surface) {
+            return None;
+        }
         let applied_generation = next_live_generation();
         self.live_neural_selection = Some(LiveNeuralSelection {
             generation: applied_generation,
@@ -5690,7 +5694,7 @@ impl SlimeEngine {
         }
 
         let pending = self.romaji.pending();
-        if self.pending_keeps_current_preview(pending) {
+        if self.pending_keeps_current_preview(pending) || self.pending_polite_particle() {
             return;
         }
 
@@ -5740,6 +5744,7 @@ impl SlimeEngine {
         let mut previous = self.live_preview.clone();
         if can_evaluate && let Some(previous) = previous.as_mut() {
             reopen_stable_prefix_before_sokuon(previous, &resolved);
+            polite_ending::advance_connective(previous, &resolved);
         }
 
         if can_evaluate {
@@ -5754,6 +5759,9 @@ impl SlimeEngine {
                     || self.apply_live_fallback_preview(previous.as_ref(), &resolved)
             };
             if updated {
+                if self.repair_polite_ending(previous.as_ref(), &resolved) {
+                    return;
+                }
                 if self.keep_preview_before_pending_n(previous.as_ref()) {
                     self.live_preview = previous;
                 } else {
@@ -10142,7 +10150,7 @@ fn conversion_has_fragmented_literal_leading_edge(conversion: &Conversion) -> bo
 
 fn live_boundary_may_continue_word(preview: &LivePreview, resolved_reading: &str) -> bool {
     // Particle-looking edges can still belong to a longer word: と may
-    // continue とき or ところ, and で may continue できない. Keep the
+    // continue とき or ところ, and で may continue できない or です. Keep the
     // boundary open without forcing either surface.
     let Some(suffix) = resolved_reading.strip_prefix(&preview.reading) else {
         return false;
@@ -10155,7 +10163,7 @@ fn live_boundary_may_continue_word(preview: &LivePreview, resolved_reading: &str
             && suffix.chars().count() == 1)
         || (preview.reading.ends_with('で')
             && preview.surface.ends_with('で')
-            && suffix.starts_with('き'))
+            && suffix.starts_with(['き', 'す']))
 }
 
 fn live_pending_boundary_can_start_katakana_word(

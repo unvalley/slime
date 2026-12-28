@@ -143,6 +143,30 @@ enum AdapterTests {
             "commit actions should replace AppKit marked text with the selected candidate"
         )
 
+        // SLIME_NO_SELECTION is SIZE_MAX, which Swift's Int reads as -1.
+        let selectionEngine = try RustEngine(dataDirectory: testDirectory)
+        var plainPreedits: [RustEngine.Action] = []
+        for scalar in "watashihanihon".unicodeScalars {
+            plainPreedits += try selectionEngine.process(.character(scalar))
+                .filter { $0.type == "update_preedit" }
+        }
+        plainPreedits += try selectionEngine.process(.space)
+            .filter { $0.type == "update_preedit" }
+        try expect(
+            !plainPreedits.isEmpty
+                && plainPreedits.allSatisfy { $0.selectedStart == nil && $0.selectedLength == nil },
+            "plain and whole-phrase preedits must not report a segment selection"
+        )
+        let segmentedPreedit = try expectValue(
+            try selectionEngine.process(.nextSegment).first(where: { $0.type == "update_preedit" }),
+            "segment navigation should update the preedit"
+        )
+        try expect(
+            (segmentedPreedit.selectedStart ?? -1) > 0
+                && (segmentedPreedit.selectedLength ?? 0) > 0,
+            "segmented preedit should select the active segment in UTF-16 units"
+        )
+
         let typoEngine = try RustEngine(dataDirectory: testDirectory)
         _ = try typoEngine.setOptions(
             liveConversion: false,
@@ -372,6 +396,31 @@ enum AdapterTests {
             dictionaryPacks: 0b111
         )
         var livePreedit: String?
+        for (keys, expected) in [
+            ("koujou", "向上"),
+            ("tatoebakoujou", "例えば向上"),
+            ("seidonokoujou", "精度の向上"),
+        ] {
+            for scalar in keys.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "unexpected LIVE result for \(keys)")
+            var remaining = expected
+            while !remaining.isEmpty {
+                remaining.removeLast()
+                let actions = try conservativeLiveEngine.process(.backspace)
+                try expect(!actions.contains { $0.type == "commit" }, "Delete committed text")
+                if remaining.isEmpty {
+                    try expect(actions.contains { $0.type == "clear" }, "Delete must clear marked text")
+                } else {
+                    try expect(
+                        actions.contains { $0.type == "update_preedit" && $0.text == remaining },
+                        "Delete must remove only the last visible character"
+                    )
+                }
+            }
+        }
         for scalar in "soushimashou".unicodeScalars {
             let actions = try conservativeLiveEngine.process(.character(scalar))
             livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
@@ -431,6 +480,88 @@ enum AdapterTests {
             "a new n-syllable after ん must not create a phantom ん in live conversion"
         )
         _ = try conservativeLiveEngine.process(.enter)
+
+        for scalar in "hahagaitatokiniha".unicodeScalars {
+            let actions = try conservativeLiveEngine.process(.character(scalar))
+            livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+        }
+        try expect(
+            livePreedit == "母がいたときには",
+            "a temporal toki must not be sealed as the particle to followed by ki"
+        )
+        let temporalCommit = try conservativeLiveEngine.process(.enter)
+        try expect(
+            temporalCommit.filter { $0.type == "commit" }.map(\.text) == ["母がいたときには"],
+            "Enter should commit the temporal LIVE display unchanged"
+        )
+
+        for (input, expected) in [
+            ("kyouhan", "今日はn"),
+            ("aniwo", "今日は何を"),
+        ] {
+            for scalar in input.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "pending n should preserve the topic particle")
+        }
+        let topicCommit = try conservativeLiveEngine.process(.enter)
+        try expect(
+            topicCommit.filter { $0.type == "commit" }.map(\.text) == ["今日は何を"],
+            "Enter should retain the resolved LIVE text"
+        )
+
+        for (keys, literal, continuation, expected) in [
+            ("kan", "かん", "ri", "管理"),
+            ("kin", "きん", "ngaku", "金額"),
+            ("kyounokan", "今日のかん", "ji", "今日の感じ"),
+        ] {
+            for scalar in keys.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == literal, "premature nasal conversion for \(keys)")
+            for scalar in continuation.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "failed to finish \(keys)\(continuation)")
+            _ = try conservativeLiveEngine.process(.enter)
+        }
+
+        let unstableFragments = ["語がつ", "日強", "票樹", "高ニュ", "トク著", "大ヒョ", "代表シャン"]
+        for (input, expected) in [
+            ("daiisshou", "第1章"),
+            ("hokannnoseido", "補完の精度"),
+            ("hennkannyahokannnoseidomo", "変換や補完の精度も"),
+            ("kounyuu", "購入"),
+            ("tokuchou", "特徴"),
+            ("daihyou", "代表"),
+            ("hyoujunn", "標準"),
+            ("ashitamadenihitsuyou", "明日までに必要"),
+            ("kyoujuunidaihyoushanonamae", "今日中に代表者の名前"),
+            ("kyoujuunikounyuurireki", "今日中に購入履歴"),
+            ("tashikameruhitsuyougaaru", "確かめる必要がある"),
+            ("kaiginoshiryouwotsukurimasu", "会議の資料を作ります"),
+            ("gogatsunorenkyuu", "5月の連休"),
+            ("nihongononyuuryokuhouhou", "日本語の入力方法"),
+        ] {
+            for scalar in input.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+                try expect(
+                    !unstableFragments.contains(where: { livePreedit?.contains($0) == true })
+                        && livePreedit != "日本語のにゅうりょくほ",
+                    "an unfinished suffix should keep the displayed word"
+                )
+            }
+            try expect(livePreedit == expected, "unexpected LIVE result for \(input)")
+            let commits = try conservativeLiveEngine.process(.enter)
+            try expect(
+                commits.filter { $0.type == "commit" }.map(\.text) == [expected],
+                "Enter should commit the displayed phrase for \(input)"
+            )
+        }
 
         for scalar in "tashika".unicodeScalars {
             let actions = try conservativeLiveEngine.process(.character(scalar))

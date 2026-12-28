@@ -7488,20 +7488,36 @@ impl SlimeEngine {
         } else {
             &self.resolved_reading()
         };
-        if !self.preferences.live_conversion {
-            // Without live conversion, the preedit is still in hiragana.
-            // Only infer the surface from a literal candidate prefix.
-            let Some(word) = suggestions.first().and_then(|s| s.get(..reading.len())) else {
+        let (lead, word) = if self.preferences.live_conversion {
+            let lead = shown.trim_end_matches(is_katakana_character);
+            (lead, &shown[lead.len()..])
+        } else {
+            // With kana preedit, infer the surface from the candidate. A
+            // particle can align different-length leads (ふくの → 服の).
+            let Some(first) = suggestions.first() else {
                 return false;
             };
-            return self.dictionary.prefers_complete_loanword(
-                reading,
-                word,
-                suggestions.iter().map(String::as_str),
-            );
-        }
-        let lead = shown.trim_end_matches(is_katakana_character);
-        let word = &shown[lead.len()..];
+            let Some(start) = first.find(is_katakana_character) else {
+                return false;
+            };
+            let (lead, tail) = first.split_at(start);
+            let suffix = if lead.is_empty() {
+                reading
+            } else if let Some(particle) = lead
+                .chars()
+                .next_back()
+                .filter(|&c| is_likely_particle_character(c))
+                && let Some((_, rest)) = reading.rsplit_once(particle)
+            {
+                rest
+            } else {
+                return false;
+            };
+            let Some(word) = tail.get(..suffix.len()) else {
+                return false;
+            };
+            (lead, word)
+        };
         if word.is_empty() {
             return shown.contains(is_katakana_character)
                 && Dictionary::protected_sentence_prefix(reading, &shown)
@@ -11834,6 +11850,23 @@ mod tests {
                     .handle(InputEvent::Enter)
                     .contains(&SlimeAction::Commit(shown.into()))
             );
+        }
+    }
+
+    #[test]
+    fn kana_preedit_keeps_finished_loanwords_quiet_after_a_particle() {
+        for keys in ["こーど", "このこーど", "ふくのこーど", "りょうりのれしぴ"]
+        {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: false,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.preedit, keys);
+            assert!(snapshot.candidates.is_empty(), "{snapshot:?}");
         }
     }
 

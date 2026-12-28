@@ -2799,6 +2799,18 @@ impl Dictionary {
                 .filter(|&c| best.surface.ends_with(c))
                 .map(|c| (c, best.cost.saturating_add(MULTI_SEGMENT_COST_WINDOW)))
         });
+        // When a prefix like ひつよ only has a split analysis ending in
+        // kana, don't fill the menu with alternative kanji pairs (日 + 強).
+        let short = reading.len() <= 3 * 'あ'.len_utf8();
+        let particle_tail = candidates.first().is_some_and(|best| {
+            let stem = best.surface.trim_end_matches(is_hiragana_character);
+            let tail = &best.surface[stem.len()..];
+            !stem.is_empty()
+                && tail.len() == 'あ'.len_utf8()
+                && reading.ends_with(tail)
+                && is_grammar_literal(tail)
+        });
+        let unfinished = !whole_word && self.is_unfinished_long_vowel_compound(reading);
         let mut first = true;
         let mut rejected_lead = false;
         candidates.retain(|candidate| {
@@ -2807,6 +2819,17 @@ impl Dictionary {
             if surface == reading || surface.chars().all(is_japanese_numeric_character) {
                 return true;
             }
+            if unfinished
+                && (reading.ends_with('ょ')
+                    || surface
+                        .strip_suffix('よ')
+                        .is_some_and(|s| s.chars().all(is_ideographic_character)))
+                && surface.contains(is_ideographic_character)
+                && !self.has_exact_entry(reading, surface)
+            {
+                rejected_lead |= winner;
+                return false;
+            }
             let rest = surface.trim_start_matches(is_hiragana_character);
             let lead = &surface[..surface.len() - rest.len()];
             let dangling = !lead.is_empty()
@@ -2814,16 +2837,20 @@ impl Dictionary {
                 && reading
                     .strip_prefix(lead)
                     .is_some_and(|suffix| !self.supports_literal_menu_prefix(lead, suffix, rest));
-            let split = !winner
-                && reading.len() <= 3 * 'あ'.len_utf8()
-                && (whole_word
-                    || rejected_lead
-                    || surface.starts_with(|c| matches!(c, 'ァ'..='ヺ')))
-                && surface.contains(is_ideographic_character)
-                && surface.chars().nth(1).is_some()
-                && surface
-                    .chars()
-                    .all(|c| is_ideographic_character(c) || matches!(c, 'ァ'..='ヺ' | 'ー'));
+            let split = !winner && short && surface.contains(is_ideographic_character) && {
+                let base = surface.trim_end_matches(is_hiragana_character);
+                let ending = &surface[base.len()..];
+                let mixed = base.starts_with(|c| matches!(c, 'ァ'..='ヺ'));
+                (whole_word || rejected_lead || particle_tail || mixed)
+                    && base.chars().nth(1).is_some()
+                    && base.chars().all(|c| {
+                        is_ideographic_character(c) || matches!(c, 'ァ'..='ヺ' | 'ー')
+                    })
+                    // Keep dictionary stems followed by a particle or auxiliary.
+                    && (ending.is_empty()
+                        || !reading.strip_suffix(ending)
+                            .is_some_and(|stem| self.has_exact_entry(stem, base)))
+            };
             // Do not fill a page with remote homophones of the same
             // particle phrase (今日は, 強は, 鏡は, …) or stray digits (な2).
             let remote = particle_limit
@@ -2851,6 +2878,21 @@ impl Dictionary {
         {
             candidates[..=index].rotate_right(1);
         }
+    }
+
+    // A common compound one vowel away (必要, 卒業) can otherwise
+    // split into a noun + よ or two unrelated kanji such as 卒魚.
+    fn is_unfinished_long_vowel_compound(&self, reading: &str) -> bool {
+        if !reading.ends_with(['よ', 'ょ']) || reading.len() < 3 * 'あ'.len_utf8() {
+            return false;
+        }
+        let mut found = false;
+        self.for_each_exact(&format!("{reading}う"), |entry| {
+            found |= entry.word_cost <= 4000
+                && entry.surface.chars().count() >= 2
+                && entry.surface.chars().all(is_ideographic_character);
+        });
+        found
     }
 
     // A cheap particle or auxiliary can follow another word, but doesn't

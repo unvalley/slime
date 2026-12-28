@@ -4780,8 +4780,10 @@ impl SlimeEngine {
                 // and settled particle phrases (今日は → 今日葉).
                 let short_phrase = reading_length <= 5
                     && self.reading.chars().next_back().is_some_and(|ch| {
-                        is_likely_particle_character(ch)
-                            && self.candidates.first().is_some_and(|s| s.ends_with(ch))
+                        (is_likely_particle_character(ch)
+                            && self.candidates.first().is_some_and(|s| s.ends_with(ch)))
+                            || (matches!(ch, 'よ' | 'ょ')
+                                && self.candidates.first() == Some(&self.reading))
                     });
                 let expand_paths = reading_length > 3 && !short_phrase;
                 if expand_paths {
@@ -14482,11 +14484,12 @@ mod tests {
             ..EnginePreferences::default()
         });
 
-        engine.set_external_context("うまいコーヒーが", "ました。");
-        type_text(&mut engine, "nome");
+        // The same context promotes 待ち over 町 in normal mode.
+        engine.set_external_context("患者と患者の", "時間は少ない");
+        type_text(&mut engine, "machi");
         engine.handle(InputEvent::Space);
 
-        assert_eq!(engine.snapshot().preedit, "の目");
+        assert_eq!(engine.snapshot().preedit, "町");
     }
 
     #[test]
@@ -18803,6 +18806,7 @@ mod tests {
             ("かいた", "書いた"),
             ("かいた", "描いた"),
             ("ごせん", "五千"),
+            ("ぼがい", "簿外"),
             ("てがみ", "手紙"),
         ] {
             let menu = engine.conversion_candidates(reading);
@@ -18813,8 +18817,15 @@ mod tests {
             assert!(menu.iter().any(|item| item == reading));
         }
         assert_eq!(engine.conversion_candidates("どこも")[0], "ドコモ");
-        for (reading, fragment) in [("てがみ", "て紙"), ("たけ", "た毛"), ("なに", "な2")]
-        {
+        for (reading, fragment) in [
+            ("てがみ", "て紙"),
+            ("たけ", "た毛"),
+            ("なに", "な2"),
+            ("ひつよ", "日強"),
+            ("ひつよ", "筆よ"),
+            ("そつぎょ", "卒魚"),
+            ("ていけ", "手行け"),
+        ] {
             assert!(
                 !engine
                     .conversion_candidates(reading)

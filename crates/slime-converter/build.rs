@@ -44,8 +44,33 @@ fn main() {
     ordinals::add(&mut by_reading);
     println!("cargo::rerun-if-changed=src/completion.rs");
     let mut prefixes = BTreeSet::new();
+    let mut suggestion_prefixes = BTreeSet::new();
     for (reading, entries) in &by_reading {
         for entry in entries {
+            if completion::eligible(
+                entry.left_id,
+                &entry.surface,
+                i32::from(entry.word_cost),
+                false,
+            ) {
+                suggestion_prefixes.extend(
+                    reading
+                        .char_indices()
+                        .rev()
+                        .take(3)
+                        .filter(|(end, _)| {
+                            *end > 3 * 'あ'.len_utf8()
+                                || (*end == 3 * 'あ'.len_utf8()
+                                    && completion::eligible(
+                                        entry.left_id,
+                                        &entry.surface,
+                                        i32::from(entry.word_cost),
+                                        true,
+                                    ))
+                        })
+                        .map(|(end, _)| &reading[..end]),
+                );
+            }
             prefixes.extend(completion::word_prefixes(
                 reading,
                 &entry.surface,
@@ -53,6 +78,13 @@ fn main() {
             ));
         }
     }
+    let suggestions =
+        fst::Set::from_iter(suggestion_prefixes).expect("build suggestion prefix index");
+    fs::write(
+        Path::new(&out_dir).join("mozc-completions.fst"),
+        suggestions.as_fst().as_bytes(),
+    )
+    .expect("write suggestion prefix index");
     let set = fst::Set::from_iter(prefixes).expect("build word prefix index");
     fs::write(
         Path::new(&out_dir).join("mozc-prefixes.fst"),

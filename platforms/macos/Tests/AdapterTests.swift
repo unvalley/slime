@@ -630,6 +630,31 @@ enum AdapterTests {
             dictionaryPacks: 0b111
         )
         var livePreedit: String?
+        for (keys, expected) in [
+            ("koujou", "向上"),
+            ("tatoebakoujou", "例えば向上"),
+            ("seidonokoujou", "精度の向上"),
+        ] {
+            for scalar in keys.unicodeScalars {
+                let actions = try conservativeLiveEngine.process(.character(scalar))
+                livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text
+            }
+            try expect(livePreedit == expected, "unexpected LIVE result for \(keys)")
+            var remaining = expected
+            while !remaining.isEmpty {
+                remaining.removeLast()
+                let actions = try conservativeLiveEngine.process(.backspace)
+                try expect(!actions.contains { $0.type == "commit" }, "Delete committed text")
+                if remaining.isEmpty {
+                    try expect(actions.contains { $0.type == "clear" }, "Delete must clear marked text")
+                } else {
+                    try expect(
+                        actions.contains { $0.type == "update_preedit" && $0.text == remaining },
+                        "Delete must remove only the last visible character"
+                    )
+                }
+            }
+        }
         for scalar in "soushimashou".unicodeScalars {
             let actions = try conservativeLiveEngine.process(.character(scalar))
             livePreedit = actions.last(where: { $0.type == "update_preedit" })?.text

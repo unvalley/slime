@@ -29,6 +29,7 @@ pub(crate) struct CompactEntry {
 
 pub(crate) struct CompactDictionary {
     fst: fst::raw::Fst<&'static [u8]>,
+    completions: fst::Set<&'static [u8]>,
     word_prefixes: fst::Set<&'static [u8]>,
     reverse_fst: fst::raw::Fst<&'static [u8]>,
     entry_count: usize,
@@ -57,6 +58,10 @@ impl CompactDictionary {
                 u32::from_le_bytes(ENTRIES[8..12].try_into().expect("header slice")) as usize;
             Self {
                 fst: fst::raw::Fst::new(READINGS_FST).expect("valid bundled reading FST"),
+                completions: fst::Set::new(
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-completions.fst"))[..],
+                )
+                .expect("valid completion index"),
                 word_prefixes: fst::Set::new(
                     &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-prefixes.fst"))[..],
                 )
@@ -117,6 +122,11 @@ impl CompactDictionary {
     ) {
         use fst::{IntoStreamer, Streamer};
 
+        // Most full sentences cannot be a dictionary prefix. A small
+        // negative filter avoids constructing a range stream on each key.
+        if !self.completions.contains(prefix) {
+            return;
+        }
         let mut stream = self.fst.range().gt(prefix.as_bytes()).into_stream();
         for _ in 0..128 {
             let Some((key, offset)) = stream.next() else {

@@ -35,6 +35,28 @@ pub struct DictionaryEntry {
 
 const _: () = assert!(std::mem::size_of::<DictionaryEntry>() <= 64);
 
+// Place names and titles are useful when the user has already
+// typed a distinctive prefix. Do not let a cheap proper noun
+// overwhelm a common noun that shares a short prefix.
+fn completion_priority(entry: &DictionaryEntry) -> (bool, i32, usize, &str) {
+    let cost = if matches!(entry.left_id, 1920 | 1924..=1928)
+        && !(entry.left_id == 1924
+            && entry
+                .surface
+                .ends_with(['県', '駅', '島', '線', '道', '府']))
+    {
+        entry.word_cost + 3000
+    } else {
+        entry.word_cost
+    };
+    (
+        completion::secondary(entry.left_id, &entry.surface, entry.word_cost),
+        cost,
+        entry.reading.len(),
+        &entry.surface,
+    )
+}
+
 impl DictionaryEntry {
     #[must_use]
     pub fn new(
@@ -2614,6 +2636,21 @@ impl Dictionary {
                 .any(|layer| layer.word_prefixes.contains(prefix))
     }
 
+    /// Check for a competing adverb without allocating or ranking suggestions.
+    #[must_use]
+    pub fn has_competing_adverb(&self, prefix: &str, head: &str) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        let mut found = false;
+        dict.visit_completions(prefix, |_, entry| {
+            found |= entry.left_id == 12
+                && completion::eligible(entry.left_id, entry.surface, entry.word_cost, false)
+                && !entry.surface.starts_with(head);
+        });
+        found
+    }
+
     /// Short dictionary continuations for cold-start completion. Exclude
     /// personal names, inflections and single kanji. Keep the full reading for
     /// checking pending romaji and recording explicit selection.
@@ -2628,32 +2665,7 @@ impl Dictionary {
         }
         let mut matches = Vec::new();
         dict.visit_completions(prefix, |reading, entry| {
-            let heading = entry.left_id == 2639 && entry.surface.starts_with('第');
-            let katakana = entry
-                .surface
-                .chars()
-                .all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
-            let noun = matches!(entry.left_id, 1841 | 1851 | 1931 | 1929)
-                && (katakana
-                    || entry
-                        .surface
-                        .chars()
-                        .filter(|&c| is_ideographic_character(c))
-                        .count()
-                        >= 2);
-            // Short prefixes usually have many unrelated continuations.
-            // Only suggest a common loanword or a numbered heading here.
-            let max_cost = if length == 3 {
-                if !heading && !katakana {
-                    return;
-                }
-                4_200
-            } else if entry.surface.chars().count() >= 4 {
-                7_000
-            } else {
-                5_500
-            };
-            if (heading || noun) && entry.word_cost <= max_cost {
+            if completion::eligible(entry.left_id, entry.surface, entry.word_cost, length == 3) {
                 matches.push(DictionaryEntry::with_pos(
                     reading,
                     entry.surface,
@@ -2663,13 +2675,7 @@ impl Dictionary {
                 ));
             }
         });
-        matches.sort_unstable_by(|a, b| {
-            (a.word_cost, a.reading.len(), &a.surface).cmp(&(
-                b.word_cost,
-                b.reading.len(),
-                &b.surface,
-            ))
-        });
+        matches.sort_unstable_by(|a, b| completion_priority(a).cmp(&completion_priority(b)));
         matches
     }
 

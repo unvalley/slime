@@ -723,6 +723,7 @@ fn case_particle_predicate(
     if !matches!(particle, 'を' | 'に' | 'へ')
         || reading.chars().count() > MAXIMUM_PREDICATE_READING_CHARACTERS
         || !(reading.ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る'])
+            || reading.starts_with("つとめ")
             || reading.ends_with("たい")
             || reading.ends_with("ました"))
     {
@@ -828,6 +829,9 @@ pub(crate) fn decide(
         return Decision::Literal;
     };
     if best.surface == reading && preferred.contextual.is_none() {
+        if dictionary.is_kana_greeting(reading) {
+            return Decision::ProtectedLiteral(reading.to_owned());
+        }
         return literal_winner(reading, display.stable, best, conversions.get(1));
     }
 
@@ -870,6 +874,9 @@ pub(crate) fn decide(
     }
     if best.surface == reading {
         return Decision::Literal;
+    }
+    if let Some(candidate) = continued_heading(dictionary, reading, best, display.previous) {
+        return Decision::ProtectedLiteral(candidate);
     }
     if let Some(candidate) = continued_month(dictionary, reading, best, display.previous) {
         return Decision::Continuity(candidate);
@@ -1254,6 +1261,43 @@ fn locally_supported(dictionary: &Dictionary, reading: &str, surface: &str) -> b
     })
 }
 
+/// A close homophone to the left of the pending boundary need not hide
+/// a whole dictionary word agreed on by both paths (変換や補完の精度).
+fn confirmed_word_after_pending_prefix(
+    dictionary: &Dictionary,
+    best: &Conversion,
+    other: &Conversion,
+    display: DisplaySurfaces<'_>,
+) -> bool {
+    let Some(previous) = display.previous else {
+        return false;
+    };
+    let (word, end, suffix) = match best.segments.as_slice() {
+        [.., word, end] if is_bunsetsu_particle(&end.surface) => (word, end.surface.as_str(), 2),
+        [.., word] => (word, "", 1),
+        [] => return false,
+    };
+    let Some(prefix) = best
+        .surface
+        .strip_suffix(end)
+        .and_then(|s| s.strip_suffix(&word.surface))
+    else {
+        return false;
+    };
+    // Both paths must agree on a real particle boundary. 後で and
+    // あと + で end in the same kana but split the sentence differently.
+    let Some(boundary) = best.segments.len().checked_sub(suffix + 1) else {
+        return false;
+    };
+    is_bunsetsu_particle(&best.segments[boundary].surface)
+        && previous.starts_with(prefix)
+        && word.reading.chars().count() >= 4
+        && word.surface.chars().filter(|&c| is_kanji(c)).count() >= 2
+        && !contains_decimal_digit(&word.surface)
+        && other.segments.ends_with(&best.segments[boundary..])
+        && dictionary.has_exact_entry(&word.reading, &word.surface)
+}
+
 fn decide_ranked_surface(
     dictionary: &Dictionary,
     reading: &str,
@@ -1288,18 +1332,15 @@ fn decide_ranked_surface(
         && runner_up.cost.saturating_sub(best.cost) < required_margin
     {
         if !protects_pending_prefix
-            && required_margin == MINIMUM_COST_MARGIN
-            && predicate_has_literal_alternative(best, runner_up)
-        {
-            return Decision::Continuity(best.surface.clone());
-        }
-        if !protects_pending_prefix
-            && shared_predicate_has_local_support(
-                dictionary,
-                best,
-                runner_up,
-                display.previous.unwrap_or(reading),
-            )
+            && ((required_margin == MINIMUM_COST_MARGIN
+                && predicate_has_literal_alternative(best, runner_up))
+                || confirmed_word_after_pending_prefix(dictionary, best, runner_up, display)
+                || shared_predicate_has_local_support(
+                    dictionary,
+                    best,
+                    runner_up,
+                    display.previous.unwrap_or(reading),
+                ))
         {
             return Decision::Continuity(best.surface.clone());
         }
@@ -1706,6 +1747,64 @@ fn continued_month(
     .then_some(candidate)
 }
 
+/// Do not read the start of a counter as another digit (第2し → 第24)
+/// or revert a displayed ordinal to kana. Require a matching dictionary
+/// continuation, and let a complete word such as 第二次 win normally.
+fn continued_heading(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    previous: Option<&str>,
+) -> Option<String> {
+    let shown = previous?.strip_prefix('第')?;
+    let rest = reading.strip_prefix("だい")?;
+    if best.segments.len() == 1 || shown.is_empty() {
+        return None;
+    }
+    // A pending n in "dain..." is temporarily ん. Once it resolves
+    // to に, that display no longer belongs to the current reading.
+    let digits = shown.trim_end_matches(|c: char| !c.is_ascii_digit());
+    if digits.is_empty() && !rest.starts_with(shown) {
+        return None;
+    }
+    let completions = dictionary.word_completions(reading);
+    // A numeral can be ambiguous on its own (なな), yet unambiguous
+    // after 第 when a generated heading verifies the same numeral.
+    if best
+        .surface
+        .strip_prefix('第')
+        .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        && completions.iter().any(|entry| {
+            entry
+                .surface
+                .strip_prefix(&best.surface)
+                .is_some_and(|suffix| suffix.chars().count() == 1 && suffix.ends_with(is_kanji))
+        })
+    {
+        return Some(best.surface.clone());
+    }
+    let tail = ["しょ", "じょ", "し", "せ", "こ", "か", "じ"]
+        .into_iter()
+        .find(|suffix| rest.ends_with(suffix))?;
+    let candidate = if digits.is_empty() {
+        crate::joined_live_surface("第", rest)
+    } else {
+        format!("第{digits}{tail}")
+    };
+    completions
+        .iter()
+        .any(|entry| {
+            entry.surface.strip_prefix('第').is_some_and(|number| {
+                number.starts_with(|c: char| c.is_ascii_digit())
+                    && (digits.is_empty()
+                        || number
+                            .strip_prefix(digits)
+                            .is_some_and(|suffix| suffix.chars().count() == 1))
+            })
+        })
+        .then_some(candidate)
+}
+
 fn is_calendar_month(reading: &str, surface: &str) -> bool {
     reading.ends_with("がつ")
         && surface
@@ -1720,6 +1819,13 @@ fn numeric_segment_is_supported(
 ) -> bool {
     let segment = &conversion.segments[index];
     if !contains_decimal_digit(&segment.surface) {
+        return true;
+    }
+    // The number and its counter are already one dictionary entry.
+    if segment.reading.starts_with("だい")
+        && segment.surface.starts_with('第')
+        && segment.surface.ends_with(is_kanji)
+    {
         return true;
     }
     if conversion.segments.len() == 1 && marked_prefix_surface.is_none() {

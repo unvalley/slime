@@ -1,0 +1,106 @@
+// AppKit must dispatch to a key window. Send events only to this client's
+// input context, never to the global event stream or the user's document.
+import AppKit
+import Carbon
+
+let app = NSApplication.shared
+let window = NSWindow(
+    contentRect: NSRect(x: -10000, y: -10000, width: 500, height: 60),
+    styleMask: .titled, backing: .buffered, defer: false
+)
+let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 60))
+window.contentView = view
+let context = view.inputContext!
+let apple = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+let keyCodes: [Character: Int] = [
+    "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C,
+    "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F,
+    "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I,
+    "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+    "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O,
+    "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R,
+    "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U,
+    "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+    "y": kVK_ANSI_Y, "z": kVK_ANSI_Z, ",": kVK_ANSI_Comma,
+    "-": kVK_ANSI_Minus, " ": kVK_Space, "\t": kVK_Tab,
+]
+
+enum ProbeError: Error {
+    case lostFocus, sourceUnavailable, unexpectedInput, noComposition
+}
+
+func settle(_ seconds: Double) {
+    RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+}
+
+func send(_ key: Character) throws {
+    guard app.isActive, window.isKeyWindow, window.firstResponder === view,
+          NSTextInputContext.current === context, context.selectedKeyboardInputSource == apple
+    else { throw ProbeError.lostFocus }
+    guard let code = keyCodes[key],
+          let cg = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)
+    else { throw ProbeError.unexpectedInput }
+    cg.flags = []
+    guard let event = NSEvent(cgEvent: cg) else { throw ProbeError.unexpectedInput }
+    _ = context.handleEvent(event)
+}
+
+func typeKeys(_ keys: String) throws {
+    context.discardMarkedText()
+    if view.hasMarkedText() { view.unmarkText() }
+    view.string = ""
+    view.setSelectedRange(NSRange(location: 0, length: 0))
+    for key in keys { try send(key) }
+    guard view.hasMarkedText() else { throw ProbeError.noComposition }
+}
+
+func capture() throws {
+    let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+    let inputs = try JSONDecoder().decode([[String]].self, from: data)
+    var rows: [[String]] = []
+    for input in inputs {
+        try typeKeys(input[0])
+        let live = view.string
+        try send(" ")
+        let space = view.string
+        var tab = ""
+        if !input[1].isEmpty {
+            try typeKeys(input[1])
+            settle(0.15)
+            let initial = view.string
+            try send("\t")
+            if view.string != initial { tab = view.string }
+        }
+        rows.append([input[0], input[1], live, space, tab])
+    }
+    try JSONEncoder().encode(rows).write(to: URL(fileURLWithPath: CommandLine.arguments[2]), options: .atomic)
+}
+
+func finish(_ error: Error? = nil) {
+    context.discardMarkedText()
+    if view.hasMarkedText() { view.unmarkText() }
+    if context.selectedKeyboardInputSource == apple {
+        context.selectedKeyboardInputSource = CommandLine.arguments[3]
+        settle(0.1)
+    }
+    if let error { FileHandle.standardError.write(Data("Apple IME probe failed: \(error)\n".utf8)) }
+    window.orderOut(nil)
+    app.terminate(nil)
+}
+
+window.makeKeyAndOrderFront(nil)
+window.makeFirstResponder(view)
+DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+    let filter = [kTISPropertyInputSourceID: apple] as CFDictionary
+    guard app.isActive, window.isKeyWindow,
+          let sources = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+          let source = sources.first, TISSelectInputSource(source) == noErr
+    else { return finish(ProbeError.sourceUnavailable) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        do {
+            try capture()
+            finish()
+        } catch { finish(error) }
+    }
+}
+app.run()

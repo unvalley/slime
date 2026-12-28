@@ -722,6 +722,9 @@ enum AdapterTests {
 
         let unstableFragments = ["語がつ", "日強", "票樹", "高ニュ", "トク著", "大ヒョ", "代表シャン"]
         for (input, expected) in [
+            ("daiisshou", "第1章"),
+            ("hokannnoseido", "補完の精度"),
+            ("hennkannyahokannnoseidomo", "変換や補完の精度も"),
             ("kounyuu", "購入"),
             ("tokuchou", "特徴"),
             ("daihyou", "代表"),

@@ -5063,6 +5063,7 @@ impl SlimeEngine {
         // conversion may intentionally retain a converted prefix and a
         // literal suffix, and Enter must commit exactly what was visible.
         let displayed = self.preedit();
+        let prefix_len = self.reading.len();
         self.reading.push_str(&self.romaji.flush());
         let used_conversion = matches!(
             self.candidate_kind,
@@ -5087,7 +5088,7 @@ impl SlimeEngine {
 
         let reading = self.reading.clone();
         if used_completion {
-            self.record_completion_history(&reading, &committed);
+            self.record_completion_history(&reading[..prefix_len], &committed);
         } else if used_conversion {
             let learning_reading = self.selected_learning_reading().to_owned();
             if used_explicit_whole_phrase_choice {
@@ -6704,16 +6705,20 @@ impl SlimeEngine {
         local_decision: &LiveConversionDecision,
     ) -> Option<LiveConversionDecision> {
         let local_surface = live_decision_surface(local_decision, target_reading);
-        if !surface_has_fragmented_literal_leading_edge(target_reading, local_surface) {
-            return None;
-        }
-        let local_conversion = self
-            .dictionary
-            .convert_n_best(target_reading, LIVE_FRAGMENTED_SUFFIX_PATH_LIMIT)
-            .into_iter()
-            .find(|conversion| conversion.surface == local_surface)?;
-        if !conversion_has_fragmented_literal_leading_edge(&local_conversion) {
-            return None;
+        // The noun before に distinguishes a workplace from an effort.
+        // A suffix-only search has discarded exactly that information.
+        if !(prefix.reading.ends_with('に') && target_reading.starts_with("つとめ")) {
+            if !surface_has_fragmented_literal_leading_edge(target_reading, local_surface) {
+                return None;
+            }
+            let local_conversion = self
+                .dictionary
+                .convert_n_best(target_reading, LIVE_FRAGMENTED_SUFFIX_PATH_LIMIT)
+                .into_iter()
+                .find(|conversion| conversion.surface == local_surface)?;
+            if !conversion_has_fragmented_literal_leading_edge(&local_conversion) {
+                return None;
+            }
         }
 
         // A stable surface boundary is only a display boundary; resetting the
@@ -6840,6 +6845,23 @@ impl SlimeEngine {
                 push_unique(&mut suggestions, surface);
                 if suggestions.len() == 9 {
                     break;
+                }
+            }
+            if suggestions.is_empty() {
+                let pending = self.romaji.pending();
+                for entry in self.dictionary.word_completions(&self.reading) {
+                    let remaining = &entry.reading[self.reading.len()..];
+                    if !pending.is_empty()
+                        && !slime_romaji::kana_spellings().any(|(kana, keys)| {
+                            keys.starts_with(pending) && remaining.starts_with(kana)
+                        })
+                    {
+                        continue;
+                    }
+                    push_unique(&mut suggestions, entry.surface.to_string());
+                    if suggestions.len() == 3 {
+                        break;
+                    }
                 }
             }
         }
@@ -7045,6 +7067,17 @@ impl SlimeEngine {
             return;
         }
         let Some(reading) = self.user_data.promote_completion(prefix, surface) else {
+            // Never learn the typed prefix as a reading of a longer word.
+            if let Some(entry) = self
+                .dictionary
+                .word_completions(prefix)
+                .iter()
+                .find(|entry| entry.surface == surface)
+            {
+                self.user_data.record(&entry.reading, surface);
+                self.session_history.record_commit(&entry.reading, surface);
+                return;
+            }
             // English reverse matches have no history entry yet; learn the
             // mangled reading so plain history completion covers it next time.
             if let Some(key) = english_reverse::surface_key(surface)
@@ -10714,6 +10747,140 @@ mod tests {
                     .contains(&SlimeAction::Commit(expected.to_owned()))
             );
         }
+    }
+
+    #[test]
+    fn live_and_space_resolve_headings_and_contextual_homophones() {
+        for (input, expected) in [
+            ("daiisshou", "第1章"),
+            ("だいななしょう", "第7章"),
+            ("だいじゅういっしょう", "第11章"),
+            ("だいいっしょうをよむ", "第1章を読む"),
+            ("いっしょう", "一生"),
+            ("ほら、ほかんのせいど", "ほら、補完の精度"),
+            ("へんかんやほかんのせいども", "変換や補完の精度も"),
+            ("じどうほかんのせいど", "自動補完の精度"),
+            ("くるまのほかんばしょ", "車の保管場所"),
+            ("しゃかいせいど", "社会制度"),
+            ("かいしゃにつとめる", "会社に勤める"),
+            ("かいぜんにつとめる", "改善に努める"),
+            ("かいちょうをつとめた", "会長を務めた"),
+            ("あしたのあさいちで", "明日の朝一で"),
+            ("それについては", "それについては"),
+            ("こんなはずじゃなかった", "こんなはずじゃなかった"),
+            ("おはようございます", "おはようございます"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, input);
+            assert_eq!(engine.snapshot().preedit, expected, "LIVE {input}");
+            engine.handle(InputEvent::Space);
+            assert_eq!(engine.snapshot().preedit, expected, "Space {input}");
+            if input == "daiisshou" {
+                assert!(engine.snapshot().candidates.iter().any(|s| s == "第一章"));
+            }
+        }
+    }
+
+    #[test]
+    fn disputed_particle_boundaries_cannot_bypass_the_incomplete_tail_guard() {
+        for keys in [
+            "あとでこうにゅうりれきをたしかめるひつようがある",
+            "atodekounyuurirekiwotashikameruhitsuyougaaru",
+        ] {
+            let mut engine = live_test_engine();
+            for key in keys.chars() {
+                engine.handle(InputEvent::Character(key));
+                let shown = engine.snapshot().preedit;
+                assert!(!shown.contains("確かめる日"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_counters_keep_the_displayed_ordinal_until_the_word_finishes() {
+        for (partial, display, rest, target) in [
+            ("だいいっしょ", "第いっしょ", "う", "第1章"),
+            ("だいにし", "第2し", "ょう", "第2章"),
+            ("だいさんしょ", "第3しょ", "う", "第3章"),
+            ("だいななしょ", "第7しょ", "う", "第7章"),
+            ("だいいちじょ", "第1じょ", "う", "第1条"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, partial);
+            assert_eq!(engine.snapshot().preedit, display);
+            type_text(&mut engine, rest);
+            assert_eq!(engine.snapshot().preedit, target);
+        }
+    }
+
+    #[test]
+    fn dictionary_completion_learns_only_the_full_reading_on_explicit_acceptance() {
+        for (keys, full, target) in [
+            ("daiissh", "だいいっしょう", "第1章"),
+            ("hokannnose", "ほかんのせいど", "補完の精度"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                history_learning: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().phase, Phase::Composing);
+            assert_eq!(engine.snapshot().candidates[0], target);
+            let prefix = engine.reading.clone();
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(target.to_owned()))
+            );
+            assert_eq!(engine.user_data.exact_history_surfaces(full), [target]);
+            assert_eq!(
+                engine.user_data.exact_history_surfaces(&prefix),
+                [] as [&str; 0]
+            );
+        }
+    }
+
+    #[test]
+    fn dictionary_completion_respects_pending_keys_history_and_private_mode() {
+        let prefs = EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        };
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        type_text(&mut engine, "hokannnose");
+        let shown = engine.snapshot().preedit;
+        assert_ne!(shown, "補完の精度");
+        assert!(
+            engine
+                .handle(InputEvent::Enter)
+                .contains(&SlimeAction::Commit(shown))
+        );
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        type_text(&mut engine, "hokannnosez");
+        assert_eq!(engine.snapshot().candidates, [] as [String; 0]);
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(prefs);
+        for _ in 0..5 {
+            engine.user_data.record("ほかんのせきにん", "保管の責任");
+        }
+        type_text(&mut engine, "hokannnose");
+        assert_eq!(engine.snapshot().candidates, ["保管の責任"]);
+
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            private_mode: true,
+            ..prefs
+        });
+        type_text(&mut engine, "hokannnose");
+        assert_eq!(engine.snapshot().candidates, [] as [String; 0]);
     }
 
     #[test]

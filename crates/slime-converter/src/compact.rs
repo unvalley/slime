@@ -108,6 +108,30 @@ impl CompactDictionary {
         }
     }
 
+    /// Only visit proper continuations; bound the scan even for highly
+    /// productive prefixes. Keys are borrowed from the FST stream.
+    pub(crate) fn visit_completions(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str, CompactEntry),
+    ) {
+        use fst::{IntoStreamer, Streamer};
+
+        let mut stream = self.fst.range().gt(prefix.as_bytes()).into_stream();
+        for _ in 0..128 {
+            let Some((key, offset)) = stream.next() else {
+                break;
+            };
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let reading = std::str::from_utf8(key).expect("bundled reading");
+            if reading.len() <= prefix.len() + 3 * 'あ'.len_utf8() {
+                for_each_entry_at(offset.value(), &mut |entry| visit(reading, entry));
+            }
+        }
+    }
+
     pub(crate) fn readings_for_surface(&self, surface: &str) -> Vec<(String, i32)> {
         let Some(output) = self.reverse_fst.get(surface.as_bytes()) else {
             return Vec::new();

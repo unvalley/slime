@@ -2349,6 +2349,34 @@ fn should_expand_numeric_particle_suru(reading: &str, right_context: &str) -> bo
     })
 }
 
+// Restrict this preference to the inflected verb. Standalone words,
+// compounds like 勤め先 and unrelated readings retain their own costs.
+fn tsutome_preference(left: &str) -> Option<char> {
+    if left.ends_with(['を', 'が', 'も', 'は']) {
+        return Some('務');
+    }
+    let place = left.strip_suffix('に')?;
+    if [
+        "かいしゃ",
+        "きぎょう",
+        "ぎんこう",
+        "びょういん",
+        "やくしょ",
+        "がっこう",
+        "じむしょ",
+        "みせ",
+        "しょくば",
+        "こうむてん",
+    ]
+    .iter()
+    .any(|suffix| place.ends_with(suffix))
+    {
+        Some('勤')
+    } else {
+        Some('努')
+    }
+}
+
 fn is_hiragana_character(character: char) -> bool {
     matches!(character, '\u{3040}'..='\u{309f}')
 }
@@ -2560,6 +2588,20 @@ impl Dictionary {
         found
     }
 
+    /// Kana greetings are real dictionary entries, even when the surface
+    /// equals the reading. Do not rank them as unknown literal fallbacks.
+    #[must_use]
+    pub fn is_kana_greeting(&self, reading: &str) -> bool {
+        if reading.chars().count() < 4 {
+            return false;
+        }
+        let mut found = false;
+        self.for_each_exact(reading, |entry| {
+            found |= entry.left_id == 2591 && entry.surface == reading && entry.word_cost <= 3000;
+        });
+        found
+    }
+
     /// A short extension could finish a common compound or loanword.
     /// No prediction is emitted and no continuation search is performed.
     #[must_use]
@@ -2570,6 +2612,65 @@ impl Dictionary {
                 .layers
                 .iter()
                 .any(|layer| layer.word_prefixes.contains(prefix))
+    }
+
+    /// Short dictionary continuations for cold-start completion. Exclude
+    /// personal names, inflections and single kanji. Keep the full reading for
+    /// checking pending romaji and recording explicit selection.
+    #[must_use]
+    pub fn word_completions(&self, prefix: &str) -> Vec<DictionaryEntry> {
+        let Some(dict) = self.bundled else {
+            return Vec::new();
+        };
+        let length = prefix.chars().count();
+        if length < 3 || !prefix.chars().all(is_katakana_run_character) {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        dict.visit_completions(prefix, |reading, entry| {
+            let heading = entry.left_id == 2639 && entry.surface.starts_with('第');
+            let katakana = entry
+                .surface
+                .chars()
+                .all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+            let noun = matches!(entry.left_id, 1841 | 1851 | 1931 | 1929)
+                && (katakana
+                    || entry
+                        .surface
+                        .chars()
+                        .filter(|&c| is_ideographic_character(c))
+                        .count()
+                        >= 2);
+            // Short prefixes usually have many unrelated continuations.
+            // Only suggest a common loanword or a numbered heading here.
+            let max_cost = if length == 3 {
+                if !heading && !katakana {
+                    return;
+                }
+                4_200
+            } else if entry.surface.chars().count() >= 4 {
+                7_000
+            } else {
+                5_500
+            };
+            if (heading || noun) && entry.word_cost <= max_cost {
+                matches.push(DictionaryEntry::with_pos(
+                    reading,
+                    entry.surface,
+                    entry.left_id,
+                    entry.right_id,
+                    entry.word_cost,
+                ));
+            }
+        });
+        matches.sort_unstable_by(|a, b| {
+            (a.word_cost, a.reading.len(), &a.surface).cmp(&(
+                b.word_cost,
+                b.reading.len(),
+                &b.surface,
+            ))
+        });
+        matches
     }
 
     /// Returns whether an exact reading-surface pair is already present.
@@ -5619,7 +5720,35 @@ impl Dictionary {
         protected: &mut [u8],
         mut callback: impl FnMut(usize, EntryView<'s>),
     ) {
-        self.for_each_prefix(&reading[start..], |relative_end, entry| {
+        let preference = reading[start..]
+            .starts_with("つとめ")
+            .then(|| tsutome_preference(&reading[..start]))
+            .flatten();
+        // Scheduling uses 朝一, while the standalone 朝市 remains
+        // available when talking about a market.
+        let morning = reading[start..].starts_with("あさいち")
+            && [
+                "きょうの",
+                "あしたの",
+                "あすの",
+                "あさっての",
+                "ようびの",
+                "らいしゅうの",
+            ]
+            .iter()
+            .any(|time| reading[..start].ends_with(time));
+        self.for_each_prefix(&reading[start..], |relative_end, mut entry| {
+            if morning && entry.surface == "朝一" {
+                entry.word_cost = entry.word_cost.saturating_sub(5200);
+            }
+            if preference.is_some_and(|stem| entry.surface.starts_with(stem))
+                && matches!(
+                    &reading[start..start + relative_end],
+                    "つとめ" | "つとめる" | "つとめれ" | "つとめよ"
+                )
+            {
+                entry.word_cost = entry.word_cost.saturating_sub(1800);
+            }
             protect_numeric_starts_inside_dictionary_entry(
                 reading,
                 start,
@@ -5743,9 +5872,10 @@ impl Dictionary {
     ) -> Vec<Candidate> {
         let mut candidates = Vec::<Candidate>::new();
         let mut conversions = Vec::new();
+        let greeting = self.is_kana_greeting(reading);
         let connection = self.uses_connection_costs.then(ConnectionMatrix::bundled);
         self.for_each_exact(reading, |entry| {
-            let cost = if entry.surface == reading {
+            let cost = if entry.surface == reading && !greeting {
                 LITERAL_CANDIDATE_COST
             } else {
                 // Score exact whole-reading entries with their BOS/EOS
@@ -5764,6 +5894,30 @@ impl Dictionary {
             });
         });
         let n_best = self.convert_n_best(reading, limit);
+        // Space should not force a patchwork of homophones over a
+        // well-supported all-kana grammatical phrase such as それについては.
+        let kana_phrase = n_best.first().is_some_and(|best| {
+            best.surface == reading
+                && best.segments.len() >= 3
+                && reading.chars().count() >= 6
+                && best.segments.iter().all(|s| s.surface == s.reading)
+                && best.segments.iter().any(|s| {
+                    matches!(
+                        s.reading.as_str(),
+                        "こと"
+                            | "もの"
+                            | "はず"
+                            | "ため"
+                            | "よう"
+                            | "わけ"
+                            | "について"
+                            | "ところ"
+                            | "とき"
+                            | "つもり"
+                            | "ので"
+                    )
+                })
+        });
         if let Some(best) = n_best.first() {
             let maximum_cost = best.cost.saturating_add(candidate_cost_window(reading));
             // When one strong word covers the whole reading, patchwork paths
@@ -5788,7 +5942,7 @@ impl Dictionary {
         }
 
         for conversion in conversions {
-            let cost = if conversion.surface == reading {
+            let cost = if conversion.surface == reading && !greeting && !kana_phrase {
                 LITERAL_CANDIDATE_COST
             } else {
                 ranker
@@ -12402,6 +12556,27 @@ mod tests {
         // 感じ is the cheaper word; 漢字-first would need context or user
         // history, never a cost override in the bundled dictionary.
         assert_eq!(dictionary.candidates("かんじ")[0].surface, "感じ");
+    }
+
+    #[test]
+    fn numbered_headings_cover_counter_sound_changes_and_both_number_styles() {
+        let dict = Dictionary::bundled();
+        for (reading, digits, kanji) in [
+            ("だいいっしょう", "第1章", "第一章"),
+            ("だいいっせつ", "第1節", "第一節"),
+            ("だいいちじょう", "第1条", "第一条"),
+            ("だいろっかん", "第6巻", "第六巻"),
+            ("だいはっこう", "第8項", "第八項"),
+            ("だいじっかい", "第10回", "第十回"),
+            ("だいじゅういっしょう", "第11章", "第十一章"),
+            ("だいにじゅっかい", "第20回", "第二十回"),
+            ("だいきゅうじゅうきゅうわ", "第99話", "第九十九話"),
+        ] {
+            assert!(dict.has_exact_entry(reading, digits), "{reading}");
+            assert!(dict.has_exact_entry(reading, kanji), "{reading}");
+        }
+        assert!(!dict.has_exact_entry("いっしょう", "第1章"));
+        assert!(!dict.has_exact_entry("だいろっしょう", "第6章"));
     }
 
     #[test]

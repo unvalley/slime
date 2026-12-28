@@ -63,6 +63,16 @@ python3 scripts/ime-comparison/sentences.py general --measure-only --output targ
 python3 scripts/ime-comparison/sentences.py general --baseline-measurements target/before/general-slime.tsv --measurements target/after/general-slime.tsv
 ```
 
+## 短い読みのSpace候補
+
+```sh
+python3 scripts/ime-comparison/menu.py --baseline /path/to/previous/libslime_ffi.dylib
+python3 scripts/ime-comparison/menu.py --baseline /path/to/previous/libslime_ffi.dylib \
+  --validation --output target/evaluation/ime-comparison/gsd-menu-validation.tsv
+```
+
+GSD train の日本語の語から、取得した読みが2〜5文字のものを抽出する。1つの読みにつき1回、新しいエンジンでかなを入力し、Spaceを押した直後の候補列を取得する。同音異義語を取りこぼさないよう、読みと表記の組ごとに第1候補、上位3件、上位9件、候補全体の正解を比較する。候補全体には、候補を一巡したときの追加検索は含めない。旧版で正解した組をいずれかの順位で落としたら失敗する。候補総数の減少だけでは品質改善と判定できない。`--validation` では dev と test のうち、train にない組を調べる。
+
 ## 補完と削除
 
 ```sh

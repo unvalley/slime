@@ -50,7 +50,7 @@ class Slime:
         finally:
             self.free(buf)
 
-    def replay(self, keys, tab=False, candidates=False):
+    def replay(self, keys, tab=False, candidates=False, *, space_candidates=False):
         handle = self.create()
         if not handle:
             raise RuntimeError("Could not initialize Slime")
@@ -67,7 +67,9 @@ class Slime:
             self.read(self.options(handle, True, True, False, 7))
             for key in keys:
                 actions = self.read(self.process(handle, 0, ord(key)))
-            if candidates:
+            if space_candidates:
+                actions = self.read(self.process(handle, 1, 0))
+            if candidates or space_candidates:
                 return next((a["candidates"] for a in actions if a["type"] == "show_candidates"), [])
             live = next(a["text"] for a in actions if a["type"] == "update_preedit")
             after = self.read(self.process(handle, 8 if tab else 1, 0))

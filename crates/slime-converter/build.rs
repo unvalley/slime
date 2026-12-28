@@ -18,6 +18,8 @@
 mod completion;
 #[path = "build/ordinals.rs"]
 mod ordinals;
+#[path = "build/prediction.rs"]
+mod prediction;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -43,6 +45,8 @@ fn main() {
     println!("cargo::rerun-if-changed=build/ordinals.rs");
     ordinals::add(&mut by_reading);
     println!("cargo::rerun-if-changed=src/completion.rs");
+    println!("cargo::rerun-if-changed=build/prediction.rs");
+    prediction::write(&by_reading, Path::new(&out_dir));
     let mut prefixes = BTreeSet::new();
     let mut suggestion_prefixes = BTreeSet::new();
     for (reading, entries) in &by_reading {

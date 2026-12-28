@@ -2218,11 +2218,12 @@ pub struct Snapshot {
 }
 
 /// The next consonant narrows suggestions without changing the kana
-/// reading. Cache one positive lookup and the last visible particle for
+/// reading. Cache one positive lookup and recent visible particles for
 /// this composition only. Recheck history and pending input on every key.
 #[derive(Clone, Debug, Default)]
 struct WordCompletions {
-    boundary: Option<LiveStablePrefix>,
+    boundaries: Vec<LiveStablePrefix>,
+    verb: Option<LiveStablePrefix>,
     prefix_bytes: usize,
     entries: Vec<slime_converter::DictionaryEntry>,
 }
@@ -2230,23 +2231,44 @@ struct WordCompletions {
 impl WordCompletions {
     // A suffix may be worth completing before the LIVE converter can
     // seal a phrase. Only reuse a boundary actually displayed after a key.
-    fn observe_boundary(&mut self, reading: &str, preview: Option<&LivePreview>) {
+    fn observe_boundary(
+        &mut self,
+        dictionary: &Dictionary,
+        reading: &str,
+        preview: Option<&LivePreview>,
+    ) {
         let Some(preview) = preview else {
             return;
         };
         if reading != preview.reading
             || reading.chars().count() < 2
-            || !reading.ends_with(is_live_boundary_particle_character)
             || reading.chars().next_back() != preview.surface.chars().next_back()
             || !preview.surface.contains(is_live_converted_character)
-            || self
-                .boundary
-                .as_ref()
-                .is_some_and(|p| p.reading == reading && p.surface == preview.surface)
         {
             return;
         }
-        self.boundary = Some(LiveStablePrefix {
+        if !reading.ends_with(is_live_boundary_particle_character) {
+            if dictionary.ends_completion_verb(reading, &preview.surface) {
+                self.verb = Some(LiveStablePrefix {
+                    reading: reading.to_owned(),
+                    surface: preview.surface.clone(),
+                });
+            }
+            return;
+        }
+        if self
+            .boundaries
+            .last()
+            .is_some_and(|p| p.reading == reading && p.surface == preview.surface)
+        {
+            return;
+        }
+        // A particle-like kana inside the next word (キャデラック)
+        // cannot invalidate the visible boundary before that word.
+        if self.boundaries.len() == 3 {
+            self.boundaries.remove(0);
+        }
+        self.boundaries.push(LiveStablePrefix {
             reading: reading.to_owned(),
             surface: preview.surface.clone(),
         });
@@ -4346,8 +4368,8 @@ impl SlimeEngine {
         previous_surface: Option<&str>,
         right_context: &str,
     ) -> Vec<Candidate> {
-        if previous_surface.is_some() || !right_context.is_empty() {
-            return match dictionary_limit {
+        let mut candidates = if previous_surface.is_some() || !right_context.is_empty() {
+            match dictionary_limit {
                 Some(limit) => dictionary.candidates_with_surrounding_context_limit(
                     reading,
                     previous_surface.unwrap_or_default(),
@@ -4359,12 +4381,15 @@ impl SlimeEngine {
                     previous_surface.unwrap_or_default(),
                     right_context,
                 ),
-            };
-        }
-        match dictionary_limit {
-            Some(limit) => dictionary.candidates_with_limit(reading, limit),
-            None => dictionary.candidates(reading),
-        }
+            }
+        } else {
+            match dictionary_limit {
+                Some(limit) => dictionary.candidates_with_limit(reading, limit),
+                None => dictionary.candidates(reading),
+            }
+        };
+        dictionary.prune_short_menu(reading, &mut candidates);
+        candidates
     }
 
     fn contextual_dictionary_winner<'a>(
@@ -4750,26 +4775,37 @@ impl SlimeEngine {
         match self.conversion_search {
             ConversionSearch::Initial => {
                 self.conversion_search = ConversionSearch::Expanded;
-                // Keep long-input expansion bounded: this runs only after the
-                // user reaches the end of the initial candidate list, never
-                // on first show.
-                let expanded_n_best = if reading_length <= MAX_EXPANDED_READING_CHARACTERS {
-                    SHORT_EXPANDED_N_BEST
-                } else {
-                    LONG_EXPANDED_N_BEST
-                };
-                for candidate in self.conversion_candidates_for_reading_with_limit(
-                    &self.reading,
-                    Some(expanded_n_best),
-                ) {
-                    push_unique(&mut merged, candidate);
+                // Exact words are already available. Avoid reintroducing
+                // arbitrary combinations on wraparound for very short input
+                // and settled particle phrases (今日は → 今日葉).
+                let short_phrase = reading_length <= 5
+                    && self.reading.chars().next_back().is_some_and(|ch| {
+                        is_likely_particle_character(ch)
+                            && self.candidates.first().is_some_and(|s| s.ends_with(ch))
+                    });
+                let expand_paths = reading_length > 3 && !short_phrase;
+                if expand_paths {
+                    let expanded_n_best = if reading_length <= MAX_EXPANDED_READING_CHARACTERS {
+                        SHORT_EXPANDED_N_BEST
+                    } else {
+                        LONG_EXPANDED_N_BEST
+                    };
+                    for candidate in self.conversion_candidates_for_reading_with_limit(
+                        &self.reading,
+                        Some(expanded_n_best),
+                    ) {
+                        push_unique(&mut merged, candidate);
+                    }
                 }
-                if reading_length <= MAX_COMPOUND_READING_CHARACTERS {
-                    for candidate in self.dictionary.compound_candidates(
+                if expand_paths && reading_length <= MAX_COMPOUND_READING_CHARACTERS {
+                    let mut compounds = self.dictionary.compound_candidates(
                         &self.reading,
                         COMPOUND_ENTRIES_PER_SEGMENT,
                         COMPOUND_CANDIDATE_LIMIT,
-                    ) {
+                    );
+                    self.dictionary
+                        .prune_short_menu(&self.reading, &mut compounds);
+                    for candidate in compounds {
                         push_unique(&mut merged, candidate.surface);
                     }
                     for candidate in self.dictionary.personal_name_candidates(
@@ -7076,9 +7112,8 @@ impl SlimeEngine {
         {
             return Some((&preview.surface[..end + ch.len()], index + ch.len()));
         }
-        let valid = |p: &&LiveStablePrefix| {
-            live_prefix_ends_particle(p)
-                && reading.starts_with(&p.reading)
+        let aligned = |p: &&LiveStablePrefix| {
+            reading.starts_with(&p.reading)
                 && preview.surface.starts_with(&p.surface)
                 && reading.len() >= p.reading.len() + 3 * 'あ'.len_utf8()
         };
@@ -7089,11 +7124,12 @@ impl SlimeEngine {
         ]
         .into_iter()
         .flatten()
-        .filter(valid)
+        .filter(|p| live_prefix_ends_particle(p) && aligned(p))
         .max_by_key(|p| p.reading.len())
         // A word may start with another particle (の + はいぶりっど).
         // Never displace a boundary confirmed by the converter.
-        .or_else(|| self.word_completions.boundary.as_ref().filter(valid))
+        .or_else(|| self.word_completions.boundaries.iter().rev().find(aligned))
+        .or_else(|| self.word_completions.verb.as_ref().filter(aligned))
         .map(|p| (p.surface.as_str(), p.reading.len()))
     }
 
@@ -7147,6 +7183,12 @@ impl SlimeEngine {
         let short = pending.is_empty() && reading.len() == 3 * 'あ'.len_utf8();
         let protect_short = short && self.dictionary.is_common_completion_base(reading, tail);
         if short && !protect_short && !Dictionary::confident_short_completions(entries) {
+            if !lead.is_empty()
+                && let Some((_, surface)) = self.dictionary.short_prediction(reading)
+                && (!preserve_word || surface.starts_with(tail))
+            {
+                push_unique(suggestions, joined_live_surface(lead, surface));
+            }
             return;
         }
         for entry in entries {
@@ -7179,8 +7221,11 @@ impl SlimeEngine {
         }
         if self.history_is_available() && self.reading.chars().count() >= 2 {
             if !self.live_preview_suppressed {
-                self.word_completions
-                    .observe_boundary(&self.reading, self.live_preview.as_ref());
+                self.word_completions.observe_boundary(
+                    &self.dictionary,
+                    &self.reading,
+                    self.live_preview.as_ref(),
+                );
             }
             if let Some((previous_reading, previous_surface)) =
                 self.session_history.previous_commit()
@@ -7439,6 +7484,13 @@ impl SlimeEngine {
             {
                 let suffix = &prefix[offset..];
                 if self.user_data.promote_completion(suffix, tail).is_some() {
+                    self.session_history.record_transient_surface(surface);
+                    return;
+                }
+                if let Some((full, word)) = self.dictionary.short_prediction(suffix)
+                    && word == tail
+                {
+                    self.user_data.record(full, tail);
                     self.session_history.record_transient_surface(surface);
                     return;
                 }
@@ -11439,7 +11491,10 @@ mod tests {
             engine.user_data.exact_history_surfaces("きょうのよやく"),
             [] as [&str; 0]
         );
-        assert!(engine.word_completions.boundary.is_none());
+        assert_eq!(
+            engine.word_completions.boundaries,
+            [] as [super::LiveStablePrefix; 0]
+        );
         type_text(&mut engine, "ashitanoyoyaku");
         assert_eq!(engine.snapshot().candidates, ["明日の予約明細"]);
         type_text(&mut engine, "s");
@@ -11450,6 +11505,62 @@ mod tests {
                 .iter()
                 .any(|s| s.ends_with("予約明細"))
         );
+    }
+
+    #[test]
+    fn context_prediction_waits_for_a_distinctive_stem_and_learns_the_full_word() {
+        for (keys, target, full, word) in [
+            // A lexicalized phrase has its own reading. A new lead
+            // before the same word must only teach the final noun.
+            (
+                "kaishanoshachi",
+                "会社の社長",
+                "かいしゃのしゃちょう",
+                "会社の社長",
+            ),
+            (
+                "うんそうがいしゃのしゃち",
+                "運送会社の社長",
+                "しゃちょう",
+                "社長",
+            ),
+            (
+                "あいしゃのきゃでら",
+                "愛車のキャデラック",
+                "きゃでらっく",
+                "キャデラック",
+            ),
+            ("tashikameruhitsuyo", "確かめる必要", "ひつよう", "必要"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                history_learning: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let prefix = engine.reading.clone();
+            assert_eq!(
+                engine.snapshot().candidates.first().map(String::as_str),
+                Some(target),
+                "{keys}"
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(target.into()))
+            );
+            assert_eq!(engine.user_data.exact_history_surfaces(full), [word]);
+            assert_eq!(
+                engine.user_data.exact_history_surfaces(&prefix),
+                [] as [&str; 0]
+            );
+        }
+        let dictionary = Dictionary::bundled();
+        for stem in ["ちゅう", "きょう", "しゅう"] {
+            assert!(dictionary.short_prediction(stem).is_none(), "{stem}");
+        }
     }
 
     #[test]
@@ -18656,6 +18767,69 @@ mod tests {
         type_text(&mut engine, "hon,");
 
         assert_eq!(engine.snapshot().preedit, "ほん、");
+    }
+
+    #[test]
+    fn short_space_menus_reject_detached_auxiliaries_even_after_expansion() {
+        for (keys, expected) in [
+            ("taike", ["大家", "タイケ", "田池", "たいけ"]),
+            ("たいけ", ["大家", "タイケ", "田池", "たいけ"]),
+            ("きょうは", ["今日は", "キョウハ", "教派", "きょうは"]),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, keys);
+            engine.handle(InputEvent::Space);
+            let menu = engine.snapshot().candidates;
+            assert_eq!(menu, expected);
+            engine.prepare_extended_candidate_rescore_with_limit(32);
+            for _ in 0..menu.len() {
+                engine.handle(InputEvent::NextCandidate);
+            }
+            assert_eq!(engine.snapshot().candidates, menu);
+            assert_eq!(engine.snapshot().selected, Some(0));
+        }
+    }
+
+    #[test]
+    fn short_space_menus_preserve_words_inflections_and_user_choices() {
+        let mut engine = live_test_engine();
+        for (reading, expected) in [
+            ("おちゃ", "お茶"),
+            ("ごはん", "ご飯"),
+            ("そばや", "そば屋"),
+            ("つかみわざ", "つかみ技"),
+            ("ろうじ", "ろう児"),
+            ("きょうは", "今日は"),
+            ("かいた", "書いた"),
+            ("かいた", "描いた"),
+            ("ごせん", "五千"),
+            ("てがみ", "手紙"),
+        ] {
+            let menu = engine.conversion_candidates(reading);
+            assert!(
+                menu.iter().any(|item| item == expected),
+                "{reading} {menu:?}"
+            );
+            assert!(menu.iter().any(|item| item == reading));
+        }
+        assert_eq!(engine.conversion_candidates("どこも")[0], "ドコモ");
+        for (reading, fragment) in [("てがみ", "て紙"), ("たけ", "た毛"), ("なに", "な2")]
+        {
+            assert!(
+                !engine
+                    .conversion_candidates(reading)
+                    .iter()
+                    .any(|s| s == fragment)
+            );
+        }
+        engine.set_preferences(EnginePreferences {
+            history_completion: true,
+            ..EnginePreferences::default()
+        });
+        for _ in 0..5 {
+            engine.user_data.record("たいけ", "た池");
+        }
+        assert_eq!(engine.conversion_candidates("たいけ")[0], "た池");
     }
 
     #[test]

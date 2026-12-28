@@ -2659,6 +2659,34 @@ impl Dictionary {
         self.collect_completions(prefix, false)
     }
 
+    /// An observed verb must be in a form that can modify the next noun.
+    /// A final る alone is not enough evidence (e.g. ビル).
+    #[must_use]
+    pub fn ends_completion_verb(&self, reading: &str, surface: &str) -> bool {
+        if !surface.ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る']) {
+            return false;
+        }
+        if let (Some(stem), Some(word)) =
+            (reading.strip_suffix("する"), surface.strip_suffix("する"))
+        {
+            return !word.is_empty()
+                && self.document_has_exact_pos_surface(stem, word, MOZC_VERBAL_NOUN_POS_ID);
+        }
+        let mut verb = false;
+        self.for_each_exact(reading, |entry| {
+            verb |= (MOZC_INDEPENDENT_VERB_POS_ID_START..=MOZC_INDEPENDENT_VERB_POS_ID_END)
+                .contains(&entry.left_id)
+                && entry.surface == surface;
+        });
+        verb
+    }
+
+    /// A single, distinctive continuation for use after a confirmed word boundary.
+    #[must_use]
+    pub fn short_prediction(&self, prefix: &str) -> Option<(&'static str, &'static str)> {
+        self.bundled?.short_prediction(prefix)
+    }
+
     /// The cost gap only applies to the broader Tab pool at three kana.
     /// Several forms of one word (確認, 確認済み) are supporting evidence,
     /// while close alternatives with unrelated stems call for more input.
@@ -2743,6 +2771,129 @@ impl Dictionary {
             found |= entry.surface == surface;
         });
         found
+    }
+
+    /// Filter only the Space menu. The conversion lattice stays intact for
+    /// longer input. Whole words and inflections such as 書い + た survive.
+    pub fn prune_short_menu(&self, reading: &str, candidates: &mut Vec<Candidate>) {
+        if self.bundled.is_none()
+            || !(2 * 'あ'.len_utf8()..=5 * 'あ'.len_utf8()).contains(&reading.len())
+            || !reading
+                .chars()
+                .all(|c| is_hiragana_character(c) || c == 'ー')
+        {
+            return;
+        }
+        let mut whole_word = false;
+        self.for_each_exact(reading, |entry| {
+            whole_word |= entry.surface.contains(is_ideographic_character);
+        });
+        let particle = reading.chars().next_back().filter(|&c| {
+            matches!(
+                c,
+                'が' | 'を' | 'に' | 'で' | 'と' | 'は' | 'の' | 'も' | 'へ'
+            )
+        });
+        let particle_limit = candidates.first().and_then(|best| {
+            particle
+                .filter(|&c| best.surface.ends_with(c))
+                .map(|c| (c, best.cost.saturating_add(MULTI_SEGMENT_COST_WINDOW)))
+        });
+        let mut first = true;
+        let mut rejected_lead = false;
+        candidates.retain(|candidate| {
+            let winner = std::mem::take(&mut first);
+            let surface = candidate.surface.as_str();
+            if surface == reading || surface.chars().all(is_japanese_numeric_character) {
+                return true;
+            }
+            let rest = surface.trim_start_matches(is_hiragana_character);
+            let lead = &surface[..surface.len() - rest.len()];
+            let dangling = !lead.is_empty()
+                && rest.starts_with(|c| is_ideographic_character(c) || matches!(c, 'ァ'..='ヺ'))
+                && reading
+                    .strip_prefix(lead)
+                    .is_some_and(|suffix| !self.supports_literal_menu_prefix(lead, suffix, rest));
+            let split = !winner
+                && reading.len() <= 3 * 'あ'.len_utf8()
+                && (whole_word
+                    || rejected_lead
+                    || surface.starts_with(|c| matches!(c, 'ァ'..='ヺ')))
+                && surface.contains(is_ideographic_character)
+                && surface.chars().nth(1).is_some()
+                && surface
+                    .chars()
+                    .all(|c| is_ideographic_character(c) || matches!(c, 'ァ'..='ヺ' | 'ー'));
+            // Do not fill a page with remote homophones of the same
+            // particle phrase (今日は, 強は, 鏡は, …) or stray digits (な2).
+            let remote = particle_limit
+                .is_some_and(|(c, limit)| candidate.cost > limit && surface.ends_with(c));
+            let digit = !surface.starts_with(|c: char| c.is_ascii_digit() || c == '第')
+                && surface.contains(|c: char| c.is_ascii_digit());
+            let keep =
+                !(dangling || split || remote || digit) || self.has_exact_entry(reading, surface);
+            rejected_lead |= winner && !keep;
+            keep
+        });
+        let mut demonstrative = false;
+        if let Some((particle, _)) = particle_limit
+            && let Some(head) = reading.strip_suffix(particle)
+            && !whole_word
+        {
+            self.for_each_exact(head, |e| {
+                demonstrative |=
+                    matches!(e.left_id, 1905 | 1906) && e.surface == head && e.word_cost < 2000;
+            });
+        }
+        if (rejected_lead || demonstrative)
+            && !whole_word
+            && let Some(index) = candidates.iter().position(|c| c.surface == reading)
+        {
+            candidates[..=index].rotate_right(1);
+        }
+    }
+
+    // A cheap particle or auxiliary can follow another word, but doesn't
+    // license an isolated た + 池 or たい + 家. Check the competing POS,
+    // including productive noun suffixes (そば + 屋) and honorifics.
+    fn supports_literal_menu_prefix(&self, lead: &str, suffix: &str, rest: &str) -> bool {
+        let mut prefix = false;
+        let mut dependent = false;
+        let mut independent = false;
+        let mut noun = false;
+        self.for_each_exact(lead, |entry| {
+            if entry.surface != lead {
+                return;
+            }
+            prefix |= matches!(entry.left_id, 2597..=2639 | 2660..=2671);
+            dependent |= matches!(entry.left_id, 29..=477) && entry.word_cost <= 1000;
+            noun |= matches!(
+                entry.left_id,
+                MOZC_GENERAL_NOUN_POS_ID | MOZC_VERBAL_NOUN_POS_ID
+            );
+            independent |= entry.word_cost <= 3500
+                && matches!(entry.left_id, 1..=28 | 577..=856 | 1841..=1931 | 2400..=2591);
+        });
+        if prefix {
+            return true;
+        }
+        if dependent || lead.chars().nth(1).is_none() {
+            return false;
+        }
+        if noun {
+            let mut attaches = false;
+            self.for_each_exact(suffix, |entry| {
+                attaches |= entry.surface == rest && entry.left_id == 1949;
+            });
+            if attaches {
+                return true;
+            }
+        }
+        independent
+            && !matches!(
+                suffix,
+                "は" | "が" | "の" | "に" | "を" | "と" | "で" | "へ" | "も"
+            )
     }
 
     /// A short prefix may already be a high-frequency word in its own

@@ -29,6 +29,7 @@ pub(crate) struct CompactEntry {
 
 pub(crate) struct CompactDictionary {
     fst: fst::raw::Fst<&'static [u8]>,
+    predictions: fst::Map<&'static [u8]>,
     completions: fst::Set<&'static [u8]>,
     word_prefixes: fst::Set<&'static [u8]>,
     reverse_fst: fst::raw::Fst<&'static [u8]>,
@@ -58,6 +59,10 @@ impl CompactDictionary {
                 u32::from_le_bytes(ENTRIES[8..12].try_into().expect("header slice")) as usize;
             Self {
                 fst: fst::raw::Fst::new(READINGS_FST).expect("valid bundled reading FST"),
+                predictions: fst::Map::new(
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/short-predictions.fst"))[..],
+                )
+                .expect("prediction index"),
                 completions: fst::Set::new(
                     &include_bytes!(concat!(env!("OUT_DIR"), "/mozc-completions.fst"))[..],
                 )
@@ -111,6 +116,12 @@ impl CompactDictionary {
                 for_each_entry_at(block, &mut |entry| callback(index + 1, entry));
             }
         }
+    }
+
+    pub(crate) fn short_prediction(&self, prefix: &str) -> Option<(&'static str, &'static str)> {
+        const DATA: &str = include_str!(concat!(env!("OUT_DIR"), "/short-predictions.tsv"));
+        let offset = usize::try_from(self.predictions.get(prefix)?).ok()?;
+        DATA.get(offset..)?.split_once('\n')?.0.split_once('\t')
     }
 
     /// Only visit proper continuations; bound the scan even for highly

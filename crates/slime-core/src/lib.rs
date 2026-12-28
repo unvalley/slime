@@ -5670,6 +5670,19 @@ impl SlimeEngine {
         }
     }
 
+    // A speculative n adds no evidence when it stays literal or turns
+    // a completed kanji word into a katakana fragment (代表者 → 代表シャン).
+    fn keep_preview_before_pending_n(&self, previous: Option<&LivePreview>) -> bool {
+        let (Some(old), Some(new)) = (previous, self.live_preview.as_ref()) else {
+            return false;
+        };
+        self.romaji.pending() == "n"
+            && old.reading == self.reading
+            && old.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
+            && (new.surface.ends_with('ん')
+                || (new.surface.ends_with('ン') && old.surface.ends_with(is_kanji_character)))
+    }
+
     fn refresh_live_preview(&mut self) {
         if !self.preferences.live_conversion {
             self.live_preview = None;
@@ -5741,22 +5754,10 @@ impl SlimeEngine {
                     || self.apply_live_fallback_preview(previous.as_ref(), &resolved)
             };
             if updated {
-                // A speculative n adds no evidence if it stays literal or
-                // turns a completed kanji word into a katakana fragment
-                // (代表者 → 代表シャン). Keep the actual kana preview,
-                // including its boundaries, until the syllable resolves.
-                if self.romaji.pending() == "n"
-                    && let Some(old) = previous.as_ref()
-                    && old.reading == self.reading
-                    && old.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
-                    && let Some(new) = self.live_preview.as_ref()
-                    && (new.surface.ends_with('ん')
-                        || (new.surface.ends_with('ン')
-                            && old.surface.ends_with(is_kanji_character)))
-                {
+                if self.keep_preview_before_pending_n(previous.as_ref()) {
                     self.live_preview = previous;
                 } else {
-                    self.guard_live_rollback(held, previous.as_ref());
+                    self.guard_live_rollback(held.as_ref(), previous.as_ref());
                 }
                 return;
             }
@@ -5788,7 +5789,7 @@ impl SlimeEngine {
             });
         }
         self.live_preview = None;
-        self.guard_live_rollback(held, previous.as_ref());
+        self.guard_live_rollback(held.as_ref(), previous.as_ref());
     }
 
     fn refresh_full_live_preview(

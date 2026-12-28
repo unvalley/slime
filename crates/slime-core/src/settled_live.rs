@@ -26,10 +26,10 @@ impl SlimeEngine {
     // the next key. Never feed the retained surface back into ranking.
     pub(super) fn guard_live_rollback(
         &mut self,
-        held: Option<LiveStablePrefix>,
+        held: Option<&LiveStablePrefix>,
         previous: Option<&super::LivePreview>,
     ) {
-        let (reading, surface) = if let Some(old) = &held {
+        let (reading, surface) = if let Some(old) = held {
             (&old.reading, &old.surface)
         } else if let Some(old) = previous {
             (&old.reading, &old.surface)

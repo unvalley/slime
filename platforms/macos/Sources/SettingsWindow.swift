@@ -302,10 +302,48 @@ enum InstalledDictionaryPackBridge {
     static var wordsLoader: (String) throws -> [DomainDictionaryWord] = { _ in [] }
 }
 
-enum SettingsTab: String {
-    case general
-    case dictionary
-    case history
+enum SettingsTab: String, CaseIterable {
+    case general, dates, packs, dictionary, history
+
+    var title: String {
+        switch self {
+        case .general: return "一般"
+        case .dates: return "日付候補"
+        case .packs: return "分野別・追加辞書"
+        case .dictionary: return "ユーザー辞書"
+        case .history: return "入力履歴"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .dates: return "calendar"
+        case .packs: return "books.vertical.fill"
+        case .dictionary: return "character.book.closed.fill"
+        case .history: return "clock.arrow.circlepath"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .general: return .gray
+        case .dates: return .red
+        case .packs: return .purple
+        case .dictionary: return .blue
+        case .history: return .orange
+        }
+    }
+
+    var terms: String {
+        switch self {
+        case .general: return "ライブ変換 入力ミス 訂正 補完 学習 履歴 プライバシー アンインストール 予測"
+        case .dates: return "きょう 今日 あした 明日 きのう 昨日 " + DateCandidateFormat.allCases.map(\.name).joined(separator: " ")
+        case .packs: return "テクノロジー ビジネス クリエイティブ 専門用語 辞書パック"
+        case .dictionary: return "登録 単語 追加 読み込み 書き出す インポート エクスポート"
+        case .history: return "学習データ 整理 消去 削除"
+        }
+    }
 }
 
 private enum SystemInstallation {
@@ -335,25 +373,160 @@ private enum SystemInstallation {
 struct SettingsRootView: View {
     @StateObject private var model = SettingsModel()
     @State private var selection: SettingsTab
+    @State private var back: [SettingsTab] = []
+    @State private var forward: [SettingsTab] = []
+    @State private var query = ""
+    @FocusState private var searching: Bool
+    @Environment(\.colorScheme) private var scheme
 
     init(initialTab: SettingsTab = .general) {
         _selection = State(initialValue: initialTab)
     }
 
-    var body: some View {
-        TabView(selection: $selection) {
-            GeneralSettingsView(model: model)
-                .tabItem { Label("一般", systemImage: "gearshape") }
-                .tag(SettingsTab.general)
-            DictionarySettingsView(model: model)
-                .tabItem { Label("ユーザー辞書", systemImage: "character.book.closed") }
-                .tag(SettingsTab.dictionary)
-            HistorySettingsView(model: model)
-                .tabItem { Label("入力履歴", systemImage: "clock.arrow.circlepath") }
-                .tag(SettingsTab.history)
+    private var matches: [SettingsTab] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SettingsTab.allCases.filter { text.isEmpty || ($0.title + " " + $0.terms).localizedStandardContains(text) }
+    }
+
+    private func select(_ tab: SettingsTab) {
+        if tab != selection {
+            back.append(selection)
+            forward.removeAll()
+            selection = tab
         }
-        .padding(24)
-        .frame(minWidth: 680, minHeight: 520)
+        searching = false
+        query = ""
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("設定を検索", text: $query)
+                    .textFieldStyle(.plain)
+                    .focused($searching)
+                    .onSubmit { if let first = matches.first { select(first) } }
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("検索をクリア")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(Color.primary.opacity(0.065), in: Capsule())
+            .padding(.bottom, 14)
+            if query.isEmpty {
+                HStack(spacing: 8) {
+                    Text("あ")
+                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(LinearGradient(colors: [.cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Slime").font(.headline)
+                        Text(model.liveConversion ? "ライブ変換オン" : "ライブ変換オフ")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 20)
+            }
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(matches, id: \.self) { tab in
+                        Button { select(tab) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: tab.symbol)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(width: 20, height: 20)
+                                    .foregroundStyle(.white)
+                                    .background(tab.tint.gradient, in: RoundedRectangle(cornerRadius: 5))
+                                Text(tab.title).fontWeight(selection == tab ? .semibold : .regular)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 31)
+                            .background(Color.primary.opacity(selection == tab ? 0.075 : 0), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selection == tab ? .isSelected : [])
+                        .padding(.top, tab == .dictionary && query.isEmpty ? 12 : 0)
+                    }
+                    if matches.isEmpty {
+                        Text("一致する設定がありません").font(.callout).foregroundStyle(.secondary).padding(.top, 8)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 64)
+        .frame(width: 210)
+        .background(scheme == .dark ? Color(white: 0.10) : Color.white)
+    }
+
+    private var heading: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 0) {
+                Button {
+                    if let previous = back.popLast() {
+                        forward.append(selection)
+                        selection = previous
+                        query = ""
+                    }
+                } label: {
+                    Image(systemName: "chevron.left").frame(width: 36, height: 32).contentShape(Rectangle())
+                }
+                .disabled(back.isEmpty).help("戻る").accessibilityLabel("戻る")
+                .keyboardShortcut("[", modifiers: .command)
+                Divider().frame(height: 16)
+                Button {
+                    if let next = forward.popLast() {
+                        back.append(selection)
+                        selection = next
+                        query = ""
+                    }
+                } label: {
+                    Image(systemName: "chevron.right").frame(width: 36, height: 32).contentShape(Rectangle())
+                }
+                .disabled(forward.isEmpty).help("進む").accessibilityLabel("進む")
+                .keyboardShortcut("]", modifiers: .command)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.secondary)
+            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09)))
+            Text(selection.title).font(.system(size: 16, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            VStack(spacing: 0) {
+                heading
+                switch selection {
+                case .dictionary: DictionarySettingsView(model: model).padding([.horizontal, .bottom], 20)
+                case .history: HistorySettingsView(model: model).padding([.horizontal, .bottom], 20)
+                default: GeneralSettingsView(model: model, tab: selection).id(selection)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(scheme == .dark ? Color(white: 0.135) : Color(white: 0.975))
+        }
+        .background {
+            Button("設定を検索") { searching = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .ignoresSafeArea()
+        .frame(minWidth: 760, minHeight: 510)
         .alert(
             "操作を完了できませんでした",
             isPresented: Binding(
@@ -368,130 +541,137 @@ struct SettingsRootView: View {
     }
 }
 
+private struct PreferenceSwitch: View {
+    let title: String
+    let detail: String
+    @Binding var enabled: Bool
+
+    var body: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Toggle(title, isOn: $enabled)
+                .labelsHidden()
+                .controlSize(.small)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
 private struct GeneralSettingsView: View {
     @ObservedObject var model: SettingsModel
+    let tab: SettingsTab
     @State private var confirmsUninstall = false
 
     var body: some View {
         Form {
-            Section("変換") {
-                Toggle("ライブ変換", isOn: Binding(
-                    get: { model.liveConversion },
-                    set: { model.liveConversion = $0 }
-                ))
-                Text("確度の高い部分だけを変換し、曖昧な末尾はかなのまま保ちます。Escapeで現在の入力中は停止できます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("入力ミスの訂正候補を表示", isOn: Binding(
-                    get: { model.typoCorrectionEnabled },
-                    set: { model.typoCorrectionEnabled = $0 }
-                ))
-                Text("辞書にないローマ字入力から訂正候補を探します。通常の変換を妨げることがあるため、初期状態ではオフです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("日付候補") {
-                ForEach(DateCandidateFormat.allCases) { format in
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(format.name)
-                            Text(format.example)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            if tab == .general {
+                Section("変換") {
+                    PreferenceSwitch(title: "ライブ変換", detail: "入力中に変換します。Escで今回の入力だけ停止できます。", enabled: $model.liveConversion)
+                    PreferenceSwitch(title: "入力ミスの訂正候補", detail: "辞書にないローマ字入力から、正しい読みを推測します。", enabled: $model.typoCorrectionEnabled)
+                }
+                Section("補完と学習") {
+                    PreferenceSwitch(title: "入力中に候補を表示", detail: "履歴や辞書から続きを提案します。Tabで候補を確定できます。", enabled: $model.historyCompletion)
+                    PreferenceSwitch(title: "確定した候補を学習", detail: "選んだ変換や補完を、このMacに最大500件保存します。", enabled: $model.historyLearning)
+                }
+                if SystemInstallation.canUninstall {
+                    Section("アプリ") {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("SlimeをこのMacから削除")
+                                Text("ユーザー辞書、設定、入力履歴は残します。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("アンインストール…", role: .destructive) {
+                                confirmsUninstall = true
+                            }
                         }
-                        Spacer()
-                        Toggle(format.name, isOn: Binding(
-                            get: { model.isDateCandidateFormatEnabled(format) },
-                            set: { model.setDateCandidateFormat(format, enabled: $0) }
-                        ))
-                        .labelsHidden()
                     }
                 }
-                Text("「きのう」「きょう」「あした」の変換候補に、選択した形式だけを表示します。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("補完") {
-                Toggle("入力履歴を変換候補に使用", isOn: Binding(
-                    get: { model.historyCompletion },
-                    set: { model.historyCompletion = $0 }
-                ))
-                Toggle("新しい確定結果を学習", isOn: Binding(
-                    get: { model.historyLearning },
-                    set: { model.historyLearning = $0 }
-                ))
-                Text("履歴の利用と新規学習は別々に停止できます。明示的に選んだ変換や補完候補を最大500件、このMac内だけに保存し、ライブ変換には使用しません。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("分野別辞書") {
-                DomainDictionaryToggle(
-                    title: "テクノロジー",
-                    description: "プログラミング、インフラ、ソフトウェア開発の用語",
-                    mask: 1 << 0,
-                    model: model
-                )
-                DomainDictionaryToggle(
-                    title: "ビジネス",
-                    description: "契約、請求、会計、社内手続きの用語",
-                    mask: 1 << 1,
-                    model: model
-                )
-                DomainDictionaryToggle(
-                    title: "クリエイティブ",
-                    description: "デザイン、映像、制作進行の用語",
-                    mask: 1 << 2,
-                    model: model
-                )
-                Text("必要な辞書だけを有効にできます。基本辞書とユーザー辞書は常に利用されます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("追加辞書") {
-                if model.installedDictionaryPacks.isEmpty {
-                    Text("インストール済みの追加辞書はありません。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(model.installedDictionaryPacks) { pack in
-                        InstalledDictionaryPackRow(pack: pack)
+            } else if tab == .dates {
+                Section("日付候補") {
+                    ForEach(DateCandidateFormat.allCases) { format in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(format.name)
+                                Text(format.example)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Toggle(format.name, isOn: Binding(
+                                get: { model.isDateCandidateFormatEnabled(format) },
+                                set: { model.setDateCandidateFormat(format, enabled: $0) }
+                            ))
+                            .labelsHidden()
+                            .controlSize(.small)
+                        }
                     }
-                }
-                ForEach(model.dictionaryPackLoadIssues, id: \.file) { issue in
-                    Label {
-                        Text("\(issue.file): \(issue.message)")
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle")
-                    }
-                    .foregroundStyle(.orange)
-                }
-                HStack {
-                    Text("追加辞書パックは、このMacにインストールすると自動的に有効になります。")
+                    Text("「きのう」「きょう」「あした」の変換候補に、選択した形式だけを表示します。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("再読み込み") {
-                        model.reloadInstalledDictionaryPacks()
-                    }
                 }
-            }
-            if SystemInstallation.canUninstall {
-                Section("アプリ") {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("SlimeをこのMacから削除")
-                            Text("ユーザー辞書、設定、入力履歴は残します。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            } else if tab == .packs {
+                Section("分野別辞書") {
+                    DomainDictionaryToggle(
+                        title: "テクノロジー",
+                        description: "プログラミング、インフラ、ソフトウェア開発の用語",
+                        mask: 1 << 0,
+                        model: model
+                    )
+                    DomainDictionaryToggle(
+                        title: "ビジネス",
+                        description: "契約、請求、会計、社内手続きの用語",
+                        mask: 1 << 1,
+                        model: model
+                    )
+                    DomainDictionaryToggle(
+                        title: "クリエイティブ",
+                        description: "デザイン、映像、制作進行の用語",
+                        mask: 1 << 2,
+                        model: model
+                    )
+                    Text("必要な辞書だけを有効にできます。基本辞書とユーザー辞書は常に利用されます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("追加辞書") {
+                    if model.installedDictionaryPacks.isEmpty {
+                        Text("インストール済みの追加辞書はありません。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.installedDictionaryPacks) { pack in
+                            InstalledDictionaryPackRow(pack: pack)
                         }
+                    }
+                    ForEach(model.dictionaryPackLoadIssues, id: \.file) { issue in
+                        Label {
+                            Text("\(issue.file): \(issue.message)")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle")
+                        }
+                        .foregroundStyle(.orange)
+                    }
+                    HStack {
+                        Text("追加辞書パックは、このMacにインストールすると自動的に有効になります。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Spacer()
-                        Button("アンインストール…", role: .destructive) {
-                            confirmsUninstall = true
+                        Button("再読み込み") {
+                            model.reloadInstalledDictionaryPacks()
                         }
                     }
                 }
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .toggleStyle(.switch)
         .confirmationDialog(
             "Slimeをアンインストールしますか？",
             isPresented: $confirmsUninstall
@@ -530,6 +710,7 @@ private struct DomainDictionaryToggle: View {
                 set: { model.setDictionaryPack(mask, enabled: $0) }
             ))
             .labelsHidden()
+            .controlSize(.small)
             Button {
                 showsWords = true
             } label: {
@@ -695,8 +876,6 @@ private struct DictionarySettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("ユーザー辞書")
-                    .font(.title2.weight(.semibold))
                 Text("単語を直接追加するか、ほかの日本語入力から移行できます。")
                     .foregroundStyle(.secondary)
             }
@@ -776,8 +955,6 @@ private struct HistorySettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("入力履歴")
-                    .font(.title2.weight(.semibold))
                 Text("補完と変換順位に使われる、このMac内だけの学習データです。")
                     .foregroundStyle(.secondary)
             }
@@ -891,13 +1068,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private init() {
-        let hostingController = NSHostingController(rootView: SettingsRootView())
-        let window = NSWindow(contentViewController: hostingController)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550),
+                              styleMask: .titled, backing: .buffered, defer: false)
         window.title = "Slime設定"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
-        window.contentMinSize = NSSize(width: 680, height: 520)
-        window.setContentSize(NSSize(width: 760, height: 600))
+        window.contentMinSize = NSSize(width: 760, height: 510)
+        window.setContentSize(NSSize(width: 800, height: 550))
         super.init(window: window)
         window.delegate = self
     }
@@ -909,9 +1089,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     func present(initialTab: SettingsTab = .general) {
         NSApp.setActivationPolicy(.accessory)
+        let size = window?.frame.size
         window?.contentViewController = NSHostingController(
             rootView: SettingsRootView(initialTab: initialTab)
         )
+        if let size { window?.setContentSize(size) }
         showWindow(nil)
         window?.center()
         window?.makeKeyAndOrderFront(nil)

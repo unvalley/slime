@@ -250,3 +250,45 @@ bash scripts/verify-macos-bundle.sh
 以上の連続部分を共有する文を除外する。1〜5文字の出現回数を集計し、長い系列の
 低頻度項目を間引く。ファイルは8バイトの形式識別子と128 MiBの表からなる。
 各バケットには上位8件の照合用タグと対数頻度だけを格納する。利用者の履歴は使わない。
+
+### 高精度版で同音異義語の順位を学習する
+
+上記の文字列頻度モデル（SLIMEL01）に、候補を比較する決定木を追加できる。
+省略時は従来のファイルもそのまま読み込める。補完と同じ単語頻度と単語ベクトルを
+学習・ビルドの両方で指定する。補完の採点には決定木を使用しない。
+
+追加データは [CC-100 日本語版の第3ファイル](https://huggingface.co/datasets/izumi-lab/cc100-ja-filter-ja-normal/resolve/main/data/train-00002-of-00028-be9a4350d2457930.parquet)
+を同じ PARQUET_DIR に置く。JWTD は文字列頻度の学習から除外した10行ごとの
+文を使う。一般文・開発用・検証用の表記や読みと一致する例と、そのいずれかと
+12文字以上の連続部分を共有する表記は除外する。学習には正解表記と辞書候補の
+比較だけを使い、Apple の出力やユーザーの入力は使わない。
+
+以下は Python 3.12、DuckDB 2.0.1、fugashi 1.5.2、unidic-lite 1.0.8、
+CatBoost 1.2.10、NumPy で検証した手順。再学習するときは頻度モデルと別の出力名を指定する。
+
+```sh
+s=scripts/ime-comparison
+export SLIME_COMPLETION_FREQUENCIES="$data/ja.tsv"
+export SLIME_COMPLETION_VECTORS="$data/vectors.bin"
+ranked="$PWD/target/evaluation/Ranked.live"
+python3 "$s/train_live_ranker.py" "$PARQUET_DIR" "$SLIME_LIVE_MODEL" "$ranked"
+export SLIME_LIVE_MODEL="$ranked"
+bash scripts/build-macos.sh
+bash scripts/verify-macos-bundle.sh
+```
+
+SLIMEL02 は8バイトの識別子と従来の頻度表に続けて、深さ6の対称木150本を
+リトルエンディアンで格納する。各木は6組の特徴番号（u8）と閾値（f32）、
+続いて64個の葉の値（f32）を持つ。追加分は42,900バイト。
+ファイルサイズや特徴番号が不正なモデルは読み込まない。
+
+### 失点と前回からの悪化を重複なく追跡する
+
+```sh
+python3 scripts/ime-comparison/live_losses.py --bundle "$BASE_APP" \
+  --previous "$OLDER_APP" --candidate "$NEW_APP" --output "$out/recovery.tsv"
+```
+
+基準版が不正解で、Apple または旧版が正解した文を1行ずつ出力する。
+両方に該当する文も1回だけ記録する。新たな失点や表示の変化は上記の
+transitions.py で全件、補完は predictions.py で別に検証する。

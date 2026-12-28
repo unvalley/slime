@@ -40,11 +40,19 @@ else
 fi
 
 if [[ -n "$live_model" ]]; then
-  if [[ -z "$neural_model" || "$neural_profile" != high-accuracy || ! -f "$live_model" ]] ||
-      [[ "$(stat -f %z "$live_model")" != 134217736 || "$(head -c 8 "$live_model")" != SLIMEL01 ]]; then
+  if [[ -z "$neural_model" || "$neural_profile" != high-accuracy || ! -f "$live_model" ]]; then
     echo "SLIME_LIVE_MODEL requires the high-accuracy neural profile and a valid sentence model" >&2
     exit 1
   fi
+  case "$(head -c 8 "$live_model")-$(stat -f %z "$live_model")" in
+    SLIMEL01-134217736) ;;
+    SLIMEL02-134260636)
+      if [[ -z "${SLIME_COMPLETION_VECTORS:-}" || -z "${SLIME_COMPLETION_FREQUENCIES:-}" ]]; then
+        echo "The ranked sentence model requires completion vectors and frequencies" >&2
+        exit 1
+      fi ;;
+    *) echo "Invalid SLIME_LIVE_MODEL header or size" >&2; exit 1 ;;
+  esac
 fi
 
 neural_enabled=false

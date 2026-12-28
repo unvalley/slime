@@ -3,12 +3,25 @@
 //! to the next lattice or to completion and history lookups.
 use super::{LiveStablePrefix, SlimeEngine, grammar, is_live_converted_character};
 
+mod ranker;
 const BUCKETS: usize = 1 << 22;
 const WAYS: usize = 8;
 const TAG: u32 = 0x00ff_ffff;
 // Most alternative paths differ at only one word. Share the hot
 // n-grams across them without keeping typed data between keystrokes.
-type Counts = [(u64, f32); 256];
+struct Counts {
+    frequencies: [(u64, f32); 256],
+    transitions: [(u128, [f32; 5], f32); 256],
+}
+
+impl Counts {
+    fn new() -> Self {
+        Self {
+            frequencies: [(0, 0.); 256],
+            transitions: [(0, [0.; 5], 0.); 256],
+        }
+    }
+}
 const MIN_READING_BYTES: usize = 9 * 'あ'.len_utf8();
 const STOP: char = '。';
 
@@ -27,11 +40,17 @@ impl std::fmt::Debug for SentenceModel {
 impl SentenceModel {
     const MAGIC: &[u8; 8] = b"SLIMEL01";
     pub const SIZE: usize = Self::MAGIC.len() + BUCKETS * WAYS * 4;
+    pub const RANKED_SIZE: usize = Self::SIZE + ranker::SIZE;
+
     /// Eight entries per bucket. The high byte encodes the log count,
     /// and the other three bytes verify a match before using the count.
     #[must_use]
     pub fn load(table: Vec<u8>) -> Option<Self> {
-        if table.len() != Self::SIZE || !table.starts_with(Self::MAGIC) {
+        let legacy = table.len() == Self::SIZE && table.starts_with(Self::MAGIC);
+        let ranked = table.len() == Self::RANKED_SIZE
+            && table.starts_with(b"SLIMEL02")
+            && ranker::valid(&table[Self::SIZE..]);
+        if !legacy && !ranked {
             return None;
         }
         Some(Self {
@@ -47,7 +66,7 @@ impl SentenceModel {
         let high = u64::try_from(key >> 64).unwrap_or_default();
         let key = low ^ high.wrapping_mul(0xd6e8_feb8_6659_fd93);
         let hash = (key ^ (key >> 23)).wrapping_mul(0x9E37_79B1_85EB_CA87);
-        let slot = &mut cache[(hash >> 32) as usize % 256];
+        let slot = &mut cache.frequencies[(hash >> 32) as usize % 256];
         if slot.0 != hash {
             *slot = (hash, self.lookup(hash));
         }
@@ -71,12 +90,21 @@ impl SentenceModel {
         0.
     }
 
-    // Interpolate each longer context with the shorter one. The mass
-    // assigned to backoff falls as the context becomes more frequent.
     fn likelihood<const BACKWARD: bool>(
         &self,
         chars: impl Iterator<Item = char>,
         cache: &mut Counts,
+    ) -> (f32, f32) {
+        self.measure::<BACKWARD, false>(chars, cache, &mut [0.; 64])
+    }
+
+    // Interpolate each longer context with the shorter one. The mass
+    // assigned to backoff falls as the context becomes more frequent.
+    fn measure<const BACKWARD: bool, const DETAIL: bool>(
+        &self,
+        chars: impl Iterator<Item = char>,
+        cache: &mut Counts,
+        x: &mut [f32; 64],
     ) -> (f32, f32) {
         let mut window = if BACKWARD {
             u128::from(STOP) << 64
@@ -85,15 +113,34 @@ impl SentenceModel {
         };
         let mut prev = [self.count(u128::from(STOP), cache), 0., 0., 0., 0.];
         let (mut score, mut last) = (0., 0.);
-        for c in chars.chain([STOP]) {
+        let direction = usize::from(BACKWARD);
+        for (pos, c) in chars.chain([STOP]).enumerate() {
             let code = u128::from(c);
             window = if BACKWARD {
                 window >> 16 | code << 64
             } else {
                 window << 16 | code
             };
+            // The same five characters have the same conditional
+            // probability in a given direction across all competing paths.
+            let key = (window & ((1 << 80) - 1)) | (u128::from(BACKWARD) << 80);
+            let fold =
+                u64::try_from((key ^ (key >> 48)) & u128::from(u64::MAX)).unwrap_or_default();
+            let slot = (fold.wrapping_mul(0x9e37_79b1_85eb_ca87) >> 56) as usize;
+            if !DETAIL && cache.transitions[slot].0 == key {
+                (_, prev, last) = cache.transitions[slot];
+                score += last;
+                continue;
+            }
             let mut freq = [self.count(code, cache), 0., 0., 0., 0.];
             let mut prob = (freq[0] + 0.3) / 3_000_000_000.;
+            let mut alt = prob;
+            let mut order = 0;
+            if DETAIL {
+                x[14] += f32::from(freq[0] > 0.);
+                x[19] += (freq[0] + 1.).ln();
+                x[24] += prob.ln();
+            }
             for (i, shift) in [48, 32, 16, 0].into_iter().enumerate() {
                 let k = if BACKWARD {
                     window >> shift
@@ -105,37 +152,45 @@ impl SentenceModel {
                     freq[i + 1] = self.count(k, cache);
                     let backoff = 10. * n.sqrt() + 2.;
                     prob = (freq[i + 1] + backoff * prob) / (n + backoff);
+                    if DETAIL {
+                        let mass = 0.03 * n + 5.;
+                        alt = (freq[i + 1] + mass * alt) / (n + mass);
+                    }
+                }
+                if DETAIL {
+                    if freq[i + 1] > 0. {
+                        order = i + 1;
+                        x[15 + i] += 1.;
+                    }
+                    x[20 + i] += (freq[i + 1] + 1.).ln();
+                    x[25 + i] += prob.ln();
                 }
             }
             prev = freq;
             last = prob.ln();
+            if DETAIL {
+                x[29 + direction] += last;
+                x[31 + direction] += alt.ln();
+                x[33] += last.min(-8.) + 8.;
+                x[34] += last.min(-12.) + 12.;
+                x[35 + direction] = x[35 + direction].min(last);
+                x[37 + order] += 1.;
+                x[42 + direction] = last;
+                if pos == 0 {
+                    x[44 + direction] = last;
+                }
+                if matches!(c, '一'..='鿿') {
+                    x[46] += last;
+                }
+                if matches!(c, 'ァ'..='ヺ') {
+                    x[47] += last;
+                }
+            } else {
+                cache.transitions[slot] = (key, prev, last);
+            }
             score += last;
         }
         (score, last)
-    }
-
-    fn rank(&self, paths: Vec<(i32, String)>) -> Option<(String, f32)> {
-        let mut cache = [(0, 0.); 256];
-        paths
-            .into_iter()
-            .map(|(cost, surface)| {
-                let (left, stop) = self.likelihood::<false>(surface.chars(), &mut cache);
-                let (right, _) = self.likelihood::<true>(surface.chars().rev(), &mut cache);
-                // A log probability is a sum of negative terms. Compensate
-                // for its bias toward compressed kanji spellings, especially
-                // for longer transliterations.
-                let length = u16::try_from(surface.chars().count()).unwrap_or_default();
-                let kana =
-                    u16::try_from(surface.chars().filter(|c| matches!(c, 'ァ'..='ヺ')).count())
-                        .unwrap_or_default();
-                let score = f64::from(cost)
-                    - 250. * f64::from(left + right)
-                    - 150. * f64::from(length)
-                    - 200. * f64::from(kana);
-                (score, surface, stop)
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, s, p)| (s, p))
     }
 }
 
@@ -145,12 +200,116 @@ pub(super) struct SentencePreview {
     proposal: LiveStablePrefix,
 }
 
+impl SentencePreview {
+    // After a predicate and a particle have established a formal noun,
+    // later context may improve the rest of the sentence without changing
+    // its kana spelling. Never replace a lexical noun or part of a compound.
+    fn keep_noun_spelling(&self, next: &mut String) {
+        let old = &self.visible.surface;
+        let common = old
+            .chars()
+            .zip(next.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        if !old[..common].ends_with(['る', 'た', 'い', 'う', 'く', 'す', 'む', 'ぶ', 'ぬ'])
+        {
+            return;
+        }
+        let mut chars = next[common..].chars();
+        let noun = match chars.next() {
+            Some('時') => "とき",
+            Some('事') => "こと",
+            Some('物') => "もの",
+            Some('為') => "ため",
+            Some('所') => "ところ",
+            Some('筈') => "はず",
+            Some('訳') => "わけ",
+            _ => return,
+        };
+        if let Some(particle) = chars.next()
+            && super::is_likely_particle_character(particle)
+            && old[common..]
+                .strip_prefix(noun)
+                .is_some_and(|tail| tail.starts_with(particle))
+        {
+            next.replace_range(common..common + '時'.len_utf8(), noun);
+        }
+    }
+
+    // A weak right edge must not rewrite a distant character on its
+    // own. Confirm that change in two successive hypotheses, or wait
+    // for a strong sentence boundary. Unconverted kana may always
+    // resolve, as can the active two-character suffix.
+    fn defer_rewrite(&self, next: &LiveStablePrefix, stop: f32) -> bool {
+        if stop >= -2.65
+            || next.reading.len() - self.visible.reading.len() > 9 * 3
+            || next.surface.starts_with(&self.proposal.surface)
+        {
+            return false;
+        }
+        let old = &self.visible.surface;
+        let protected = old
+            .char_indices()
+            .rev()
+            .skip(2)
+            .find(|&(_, c)| is_live_converted_character(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        !next.surface.starts_with(&old[..protected])
+    }
+}
+
 impl SlimeEngine {
     pub fn set_sentence_model(&mut self, model: Option<&'static SentenceModel>) {
         self.sentence_model = model;
         if model.is_none() {
             self.sentence_preview = None;
         }
+    }
+
+    fn sentence_candidate(
+        &self,
+        model: &SentenceModel,
+        reading: &str,
+        base: &str,
+        initial: bool,
+    ) -> Option<(String, f32)> {
+        // Preserve the numeric formatter's month spelling as well as
+        // explicit terminology supplied by the compound layer.
+        if (initial
+            && base.ends_with(super::is_kanji_character)
+            && self.dictionary.has_sentence_word_tail(reading, base))
+            || base
+                .as_bytes()
+                .windows(4)
+                .any(|w| w[0].is_ascii_digit() && &w[1..] == "月".as_bytes())
+        {
+            return None;
+        }
+        let protected = slime_converter::Dictionary::protected_sentence_prefix(reading, base);
+        if protected.is_some_and(|(prefix, _)| base.len() - prefix.len() < 3 * 3) {
+            return None;
+        }
+        // A confirmed leading compound fixes both sides of the
+        // boundary. Search the suffix without reinterpreting the prefix.
+        let (prefix, skip) = protected.unwrap_or_default();
+        let tail = &reading[skip..];
+        if skip > 0 && tail.len() < MIN_READING_BYTES {
+            return None;
+        }
+        let budget = match tail.len() / 3 {
+            0..=15 => 20,
+            16..=24 => 48,
+            _ => 80,
+        };
+        let (mut surface, stop) = model.rank(self.dictionary.sentence_paths(tail, budget))?;
+        if skip > 0 {
+            surface.insert_str(0, prefix);
+        }
+        if protected.is_some() && (!surface.starts_with(prefix) || stop < -3.0) {
+            return None;
+        }
+        Some((surface, stop))
     }
 
     pub(super) fn refresh_sentence(&mut self) {
@@ -188,24 +347,15 @@ impl SlimeEngine {
             return;
         }
         let base = self.tail_preedit();
-        // Preserve the numeric formatter's month spelling as well as
-        // explicit terminology supplied by the compound layer.
-        if (old.is_none()
-            && base.ends_with(super::is_kanji_character)
-            && self.dictionary.has_sentence_word_tail(&reading, &base))
-            || base
-                .as_bytes()
-                .windows(4)
-                .any(|w| w[0].is_ascii_digit() && &w[1..] == "月".as_bytes())
-            || slime_converter::Dictionary::uses_bundled_compound(&reading, &base)
-        {
-            return;
-        }
-        let Some((surface, stop)) = model.rank(self.dictionary.sentence_paths(&reading, 80)) else {
+        let Some((surface, stop)) = self.sentence_candidate(model, &reading, &base, old.is_none())
+        else {
             return;
         };
-        let proposal = LiveStablePrefix { reading, surface };
-        let prior = old.filter(|p| proposal.reading.starts_with(&p.proposal.reading));
+        let prior = old.filter(|p| reading.starts_with(&p.proposal.reading));
+        let mut proposal = LiveStablePrefix { reading, surface };
+        if let Some(p) = &prior {
+            p.keep_noun_spelling(&mut proposal.surface);
+        }
         // A single newly entered kana must not introduce a fresh
         // ideograph after a complete word (e.g. ...るひ → ...る日).
         // Keep the previous proposal too, so the next key cannot promote
@@ -229,7 +379,15 @@ impl SlimeEngine {
                 reading: proposal.reading.clone(),
                 surface: base,
             }
-        } else if stop >= -4.1
+        } else if let Some(p) = &prior
+            && p.defer_rewrite(&proposal, stop)
+        {
+            p.visible.clone()
+        } else if stop >= -3.9
+            || (stop >= -4.1
+                && proposal
+                    .surface
+                    .ends_with(['う', 'る', 'た', 'い', 'す', 'だ']))
             || proposal.surface.ends_with('、')
             || (stop >= -8.
                 && proposal.surface.ends_with(is_live_converted_character)
@@ -243,7 +401,7 @@ impl SlimeEngine {
                 && proposal.reading.len() - p.visible.reading.len() >= 5 * 3
             {
                 p.proposal
-            } else if proposal.reading.len() - p.visible.reading.len() <= 8 * 3 {
+            } else if proposal.reading.len() - p.visible.reading.len() <= 10 * 3 {
                 p.visible
             } else {
                 LiveStablePrefix {
@@ -291,7 +449,7 @@ impl SlimeEngine {
                 && proposed.ends_with(super::is_kanji_character)
                 && self.dictionary.has_sentence_word_tail(&self.reading, shown);
         }
-        let mut cache = [(0, 0.); 256];
+        let mut cache = Counts::new();
         let mut support = |text: &str| {
             model.likelihood::<false>(text.chars(), &mut cache).0
                 + model.likelihood::<true>(text.chars().rev(), &mut cache).0
@@ -323,6 +481,63 @@ mod tests {
             visible,
         });
         engine
+    }
+
+    #[test]
+    fn weak_suffix_must_confirm_a_distant_rewrite() {
+        let mut p = SentencePreview {
+            visible: LiveStablePrefix {
+                reading: "めにゅーはかいせんづくし".into(),
+                surface: "メニューは海鮮づくし".into(),
+            },
+            proposal: LiveStablePrefix {
+                reading: "めにゅーはかいせんづくしで".into(),
+                surface: "メニューは海鮮づくしで".into(),
+            },
+        };
+        let next = LiveStablePrefix {
+            reading: "めにゅーはかいせんづくしでど".into(),
+            surface: "メニューは回線づくしでど".into(),
+        };
+        assert!(p.defer_rewrite(&next, -5.));
+        assert!(!p.defer_rewrite(&next, -1.));
+        p.proposal.surface = "メニューは回線づくしで".into();
+        assert!(!p.defer_rewrite(&next, -5.));
+    }
+
+    #[test]
+    fn resolving_unconverted_kana_does_not_need_a_second_vote() {
+        let visible = LiveStablePrefix {
+            reading: "にほんごのにゅうりょく".into(),
+            surface: "日本語のにゅうりょく".into(),
+        };
+        let p = SentencePreview {
+            proposal: visible.clone(),
+            visible,
+        };
+        let next = LiveStablePrefix {
+            reading: "にほんごのにゅうりょくほうほう".into(),
+            surface: "日本語の入力方法".into(),
+        };
+        assert!(!p.defer_rewrite(&next, -5.));
+    }
+
+    #[test]
+    fn late_homophones_do_not_restyle_a_closed_formal_noun() {
+        let visible = LiveStablePrefix {
+            reading: "かえったときに".into(),
+            surface: "帰ったときに".into(),
+        };
+        let p = SentencePreview {
+            proposal: visible.clone(),
+            visible,
+        };
+        let mut next = String::from("帰った時に渡す");
+        p.keep_noun_spelling(&mut next);
+        assert_eq!(next, "帰ったときに渡す");
+        let mut time = String::from("帰った時刻");
+        p.keep_noun_spelling(&mut time);
+        assert_eq!(time, "帰った時刻");
     }
 
     #[test]

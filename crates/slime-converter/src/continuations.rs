@@ -4,25 +4,105 @@ use std::sync::OnceLock;
 
 type Vector = [u8; 150];
 
-fn vector(word: &str) -> Option<&'static Vector> {
+fn index() -> &'static fst::Map<&'static [u8]> {
     static INDEX: OnceLock<fst::Map<&'static [u8]>> = OnceLock::new();
-    const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/word-vectors.bin"));
-    let index = INDEX.get_or_init(|| {
+    INDEX.get_or_init(|| {
         fst::Map::new(&include_bytes!(concat!(env!("OUT_DIR"), "/word-vectors.fst"))[..])
             .expect("word vector index")
-    });
-    let start = usize::try_from(index.get(word)?).ok()?;
+    })
+}
+
+const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/word-vectors.bin"));
+
+fn vector(word: &str) -> Option<&'static Vector> {
+    let start = usize::try_from(index().get(word)?).ok()?;
     DATA.get(start..start + 150)?.try_into().ok()
 }
 
-fn similarity(a: &Vector, b: &Vector) -> i32 {
+fn dot(a: &Vector, b: &Vector) -> i32 {
     let mut sum = 0;
     for (&left, &right) in a.iter().zip(b) {
         let (l, r) = (i32::from(left), i32::from(right));
         sum += ((l & 15) - 8) * ((r & 15) - 8) + ((l >> 4) - 8) * ((r >> 4) - 8);
     }
+    sum
+}
+
+fn similarity(a: &Vector, b: &Vector) -> i32 {
+    let sum = dot(a, b);
     // Unit vectors scaled by 40. Ignore weak correlations.
     (sum - 160).max(0)
+}
+
+// Greedy longest content word in a single FST walk. Hiragana function
+// words carry little semantic evidence and can hide the next noun.
+fn longest_word(text: &str) -> Option<(usize, &'static Vector, u16)> {
+    let fst = index().as_fst();
+    let mut node = fst.root();
+    let mut output = fst::raw::Output::zero();
+    let mut best = None;
+    for (i, &byte) in text.as_bytes().iter().take(21).enumerate() {
+        let Some(t) = node.find_input(byte) else {
+            break;
+        };
+        let edge = node.transition(t);
+        output = output.cat(edge.out);
+        node = fst.node(edge.addr);
+        if node.is_final()
+            && text
+                .get(..=i)?
+                .contains(|c| matches!(c,'一'..='鿿'|'ァ'..='ヺ'))
+        {
+            best = Some((i + 1, output.cat(node.final_output()).value()));
+        }
+    }
+    let (len, offset) = best?;
+    let offset = usize::try_from(offset).ok()?;
+    let (v, f) = DATA.get(offset..offset + 152)?.split_at(150);
+    Some((
+        len,
+        v.try_into().ok()?,
+        u16::from_le_bytes(f.try_into().ok()?),
+    ))
+}
+
+/// Coverage, word frequency and semantic coherence for the live
+/// sentence ranker. A missing optional vector index disables reranking.
+#[must_use]
+pub fn sentence_context(mut text: &str) -> Option<[f32; 12]> {
+    if DATA.is_empty() {
+        return None;
+    }
+    let mut x = [0_f32; 12];
+    let mut history = [None; 12];
+    let mut cursor = 0;
+    while let Some(first) = text.chars().next() {
+        let Some((len, vector, freq)) = longest_word(text) else {
+            text = &text[first.len_utf8()..];
+            continue;
+        };
+        x[0] += 1.;
+        x[1] += f32::from(u8::try_from(text[..len].chars().count()).ok()?);
+        x[2] += f32::from(freq);
+        x[if len == first.len_utf8() { 3 } else { 4 }] += 1.;
+        let mut peak = 0_f32;
+        for &prior in history.iter().flatten() {
+            // Each product is at most 64, with 300 components.
+            let similarity = f32::from(i16::try_from(dot(vector, prior)).ok()?);
+            peak = peak.max(similarity);
+            x[5] += similarity;
+            for (bin, threshold) in x[6..9].iter_mut().zip([200., 400., 600.]) {
+                *bin += (similarity - threshold).max(0.);
+            }
+        }
+        x[9] += peak;
+        x[10] = x[10].max(peak);
+        x[11] += (peak - 400.).max(0.);
+        history[cursor] = Some(vector);
+        cursor = (cursor + 1) % history.len();
+        text = &text[len..];
+    }
+    Some(x)
 }
 
 fn context_vector(lead: &str) -> Option<&'static Vector> {

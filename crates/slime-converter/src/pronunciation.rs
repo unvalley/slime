@@ -104,7 +104,7 @@ pub(crate) fn orthographic_long_vowel_variants(reading: &str) -> Vec<ReadingVari
         .collect()
 }
 
-fn orthographic_long_vowel_options(character: char) -> Option<&'static [char]> {
+pub(crate) fn orthographic_long_vowel_options(character: char) -> Option<&'static [char]> {
     match character {
         'ぁ' | 'あ' | 'か' | 'が' | 'さ' | 'ざ' | 'た' | 'だ' | 'な' | 'は' | 'ば' | 'ぱ'
         | 'ま' | 'ゃ' | 'や' | 'ら' | 'ゎ' | 'わ' => Some(&['あ']),

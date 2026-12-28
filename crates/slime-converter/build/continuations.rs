@@ -15,7 +15,7 @@ fn independent_noun_penalty(left_id: u16) -> i32 {
 
 pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
     println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_FREQUENCIES");
-    write_vectors(output);
+
     let mut index = fst::MapBuilder::memory();
     let mut data = String::new();
     if let Some(path) = env::var_os("SLIME_COMPLETION_FREQUENCIES") {
@@ -34,6 +34,7 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 )
             })
             .collect();
+        write_vectors(output, &frequencies);
         let mut groups = BTreeMap::<&str, Vec<(i32, &str, &str, i32)>>::new();
         for (reading, entries) in words {
             let length = reading.chars().count();
@@ -106,6 +107,8 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 data.push('\n');
             }
         }
+    } else {
+        write_vectors(output, &HashMap::new());
     }
     fs::write(
         output.join("continuations.fst"),
@@ -117,7 +120,7 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
 
 // Word vectors are normalized and quantized offline. The FST contains
 // offsets only, so startup never reads the whole table into the heap.
-fn write_vectors(output: &Path) {
+fn write_vectors(output: &Path, frequencies: &HashMap<&str, u16>) {
     println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_VECTORS");
     let mut index = fst::MapBuilder::memory();
     let mut data = Vec::new();
@@ -134,6 +137,9 @@ fn write_vectors(output: &Path) {
                 .insert(word, data.len() as u64)
                 .expect("sorted vector keys");
             data.extend_from_slice(vector);
+            let key = std::str::from_utf8(word).expect("UTF-8 vector key");
+            let frequency = frequencies.get(key).copied().unwrap_or_default();
+            data.extend_from_slice(&frequency.to_le_bytes());
             rows = rest;
         }
     }

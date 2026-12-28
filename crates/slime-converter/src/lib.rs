@@ -4,6 +4,7 @@
 mod compact;
 mod completion;
 mod continuations;
+pub use continuations::sentence_context;
 mod pronunciation;
 mod ranking;
 mod sentence;

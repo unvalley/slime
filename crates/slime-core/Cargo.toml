@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+ranker-training = []
+
+[[example]]
+name = "sentence_pairs"
+required-features = ["ranker-training"]
+
 [dependencies]
 compact_str = "0.10.0"
 ed25519-dalek = { version = "3.0", default-features = false, features = ["signature"] }

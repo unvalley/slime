@@ -707,9 +707,14 @@ fn load_neural_service(model_path: &Path) {
         return;
     };
     let path = model_path.with_extension("live");
-    if std::fs::metadata(&path)
-        .is_ok_and(|m| m.is_file() && m.len() == slime_core::SentenceModel::SIZE as u64)
-        && let Ok(bytes) = std::fs::read(&path)
+    if std::fs::metadata(&path).is_ok_and(|m| {
+        m.is_file()
+            && [
+                slime_core::SentenceModel::SIZE as u64,
+                slime_core::SentenceModel::RANKED_SIZE as u64,
+            ]
+            .contains(&m.len())
+    }) && let Ok(bytes) = std::fs::read(&path)
         && let Some(model) = slime_core::SentenceModel::load(bytes)
     {
         let _ = SENTENCE_MODEL.set(model);

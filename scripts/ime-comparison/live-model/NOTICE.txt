@@ -14,3 +14,7 @@ https://nlp.ist.i.kyoto-u.ac.jp/nl-resource/JWTD/
 izumi-lab, filtered Japanese CC-100
 https://huggingface.co/datasets/izumi-lab/cc100-ja-filter-ja-normal
 https://data.statmt.org/cc-100/
+
+The optional SLIMEL02 extension adds pairwise decision trees fitted to
+held-out JWTD training rows and a separate shard of the filtered CC-100
+data above. It contains feature thresholds and leaf scores only.

@@ -18,8 +18,8 @@ mod date_time_candidates;
 mod dictionary_packs;
 mod domain_dictionaries;
 mod english_reverse;
+mod grammar;
 mod live_conversion;
-mod polite_ending;
 mod session_history;
 mod settled_live;
 mod text_transform;
@@ -4150,7 +4150,7 @@ impl SlimeEngine {
 
         let selected = ranked_surfaces.first()?;
         let surface = snapshot.selected_surface_for_application(request, selected)?;
-        if polite_ending::breaks_ending(&self.reading, &snapshot.display_surface, &surface) {
+        if grammar::breaks_ending(&self.reading, &snapshot.display_surface, &surface) {
             return None;
         }
         let applied_generation = next_live_generation();
@@ -4540,17 +4540,14 @@ impl SlimeEngine {
             .into_iter()
             .filter(|s| should_defer_transient_history(s));
         extend_unique(&mut candidates, deferred);
-        // The literal hiragana reading stays selectable; hiding it made
-        // single-kana words like み unreachable through the candidate window.
-        let dictionary_surfaces: Vec<_> = dictionary_candidates
-            .iter()
-            .map(|candidate| candidate.surface.as_str())
-            .collect();
         if let Some(previous_surface) = previous_surface {
             let mut promoted = 0;
             self.installed_packs
                 .visit_contextual_surfaces(previous_surface, reading, |surface| {
-                    if dictionary_surfaces.contains(&surface) {
+                    if dictionary_candidates
+                        .iter()
+                        .any(|candidate| candidate.surface == surface)
+                    {
                         has_protected_candidates = true;
                         if !candidates.iter().any(|candidate| candidate == surface) {
                             candidates.push(surface.to_owned());
@@ -4559,15 +4556,13 @@ impl SlimeEngine {
                     }
                     promoted < CONTEXT_RULE_PROMOTION_LIMIT
                 });
-        }
-        // Preserve user choices above the grammatical spelling. A model
-        // correction must not turn a kana contraction into e.g. どんなもン.
-        if previous_surface.is_none()
-            && right_context.is_empty()
-            && dictionary.colloquial_phrase(reading)
-        {
-            push_unique(&mut candidates, reading.to_owned());
-            has_protected_candidates = true;
+        } else if right_context.is_empty() {
+            has_protected_candidates |= self.add_grammatical_candidate(
+                dictionary,
+                reading,
+                &dictionary_candidates,
+                &mut candidates,
+            );
         }
         let rescore = candidate_rescore_state_with_optional_limit(
             reading,
@@ -5694,7 +5689,7 @@ impl SlimeEngine {
         }
 
         let pending = self.romaji.pending();
-        if self.pending_keeps_current_preview(pending) || self.pending_polite_particle() {
+        if self.pending_keeps_current_preview(pending) || self.pending_ending_particle() {
             return;
         }
 
@@ -5744,7 +5739,7 @@ impl SlimeEngine {
         let mut previous = self.live_preview.clone();
         if can_evaluate && let Some(previous) = previous.as_mut() {
             reopen_stable_prefix_before_sokuon(previous, &resolved);
-            polite_ending::advance_connective(previous, &resolved);
+            grammar::advance_connective(previous, &resolved);
         }
 
         if can_evaluate {
@@ -5759,7 +5754,7 @@ impl SlimeEngine {
                     || self.apply_live_fallback_preview(previous.as_ref(), &resolved)
             };
             if updated {
-                if self.repair_polite_ending(previous.as_ref(), &resolved) {
+                if self.repair_grammatical_ending(previous.as_ref(), &resolved) {
                     return;
                 }
                 if self.keep_preview_before_pending_n(previous.as_ref()) {

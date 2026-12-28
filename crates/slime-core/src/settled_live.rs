@@ -173,7 +173,7 @@ impl SlimeEngine {
         }
         let reading = self.resolved_reading();
         let before = self.tail_preedit();
-        if surface == reading || super::polite_ending::breaks_ending(&reading, &before, surface) {
+        if surface == reading || super::grammar::breaks_ending(&reading, &before, surface) {
             return Vec::new();
         }
         self.live_generation = next_live_generation();

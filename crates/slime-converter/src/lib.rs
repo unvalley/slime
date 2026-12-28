@@ -1401,6 +1401,17 @@ const MOZC_SAHEN_SUFFIX_POS_ID_START: u16 = 1_936;
 const MOZC_SAHEN_SUFFIX_POS_ID_END: u16 = 1_948;
 const MOZC_YOU_GENERAL_SUFFIX_NOUN_POS_ID: u16 = 1_950;
 const MOZC_COUNTER_POS_ID: u16 = 2_011;
+/// Part of speech required immediately before an ambiguous kana ending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndingStem {
+    /// An adjectival noun or a phrase taking the copula.
+    Copular,
+    /// A noun or a finite predicate before a question particle.
+    Predicate,
+    /// A verb in its continuative form, e.g. 食べ before たい.
+    Continuative,
+}
+
 // Derived from dictionary_oss/id.def at bundled Mozc revision
 // 3f235b4eb6fcff7d14ef5f0fb8ee56de7ee4c732: 動詞,自立 + 連用形.
 // Auxiliary IDs at that same revision form the contiguous range 29..=267.
@@ -2836,6 +2847,39 @@ impl Dictionary {
             found |= entry.surface == surface;
         });
         found
+    }
+
+    /// Bound the search to eight final characters. A single kana inside
+    /// a longer composition is not enough evidence (に + 対し vs 煮たいし).
+    #[must_use]
+    pub fn supports_kana_ending(&self, reading: &str, surface: &str, stem: EndingStem) -> bool {
+        let skip = usize::from(reading.chars().nth(1).is_some());
+        for (offset, _) in reading.char_indices().rev().take(8).skip(skip) {
+            let mut found = false;
+            self.for_each_exact(&reading[offset..], |entry| {
+                if !surface.ends_with(entry.surface) || entry.word_cost > 5000 {
+                    return;
+                }
+                let copular = matches!(entry.left_id, 1931 | 2459)
+                    || (entry.left_id == 12 && entry.surface.ends_with('て'));
+                found |= match stem {
+                    EndingStem::Continuative => MOZC_VERB_CONTINUATIVE_POS_IDS
+                        .binary_search(&entry.right_id)
+                        .is_ok(),
+                    EndingStem::Copular => copular,
+                    EndingStem::Predicate => {
+                        copular
+                            || matches!(entry.left_id, MOZC_VERBAL_NOUN_POS_ID | 1850)
+                            || ((577..=856).contains(&entry.right_id)
+                                && entry.surface.ends_with('る'))
+                    }
+                };
+            });
+            if found {
+                return true;
+            }
+        }
+        false
     }
 
     /// A demonstrative + dependent noun (こんな + もん), or an adverb

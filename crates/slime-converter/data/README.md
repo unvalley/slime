@@ -34,3 +34,9 @@ scripts/update-mozc-basic-dictionary.sh
 
 The source dictionary, connection matrix, and these derived extracts are covered by the notices in
 [`MOZC_DICTIONARY_LICENSE.txt`](./MOZC_DICTIONARY_LICENSE.txt).
+
+`slime-compounds.tsv` contains Slime's own MIT-licensed compound entries
+in the same format. The build merges them into the same forward and reverse
+indexes. The accuracy compounds use the verbal noun / general noun IDs and
+a cost near the existing 測定精度 and 認識精度 entries. This leaves the
+standalone ranking of せいど and unrelated 制度 compounds unchanged.

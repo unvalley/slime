@@ -29,10 +29,12 @@ struct Entry {
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("manifest dir");
     let out_dir = env::var("OUT_DIR").expect("out dir");
-    let tsv_path = Path::new(&manifest_dir).join("data/mozc-basic.tsv");
-    println!("cargo::rerun-if-changed={}", tsv_path.display());
-
-    let by_reading = read_entries_by_reading(&tsv_path);
+    let mut by_reading = BTreeMap::new();
+    for source in ["mozc-basic.tsv", "slime-compounds.tsv"] {
+        let path = Path::new(&manifest_dir).join("data").join(source);
+        println!("cargo::rerun-if-changed={}", path.display());
+        read_entries_by_reading(&path, &mut by_reading);
+    }
     write_reverse_dictionary(&by_reading, Path::new(&out_dir));
     write_compact_dictionary(by_reading, Path::new(&out_dir));
 }
@@ -229,9 +231,8 @@ fn is_context_phrase_entry(
             && is_bounded_particle_verb_phrase(&entry.surface))
 }
 
-fn read_entries_by_reading(tsv_path: &Path) -> BTreeMap<String, Vec<Entry>> {
+fn read_entries_by_reading(tsv_path: &Path, by_reading: &mut BTreeMap<String, Vec<Entry>>) {
     let tsv = fs::read_to_string(tsv_path).expect("read bundled dictionary TSV");
-    let mut by_reading: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     for line in tsv.lines() {
         let mut columns = line.split('\t');
         let reading = columns.next().expect("reading column");
@@ -262,8 +263,6 @@ fn read_entries_by_reading(tsv_path: &Path) -> BTreeMap<String, Vec<Entry>> {
                 word_cost,
             });
     }
-
-    by_reading
 }
 
 fn write_compact_dictionary(by_reading: BTreeMap<String, Vec<Entry>>, out: &Path) {

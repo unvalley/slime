@@ -4159,7 +4159,14 @@ impl SlimeEngine {
 
         let selected = ranked_surfaces.first()?;
         let surface = snapshot.selected_surface_for_application(request, selected)?;
-        if grammar::breaks_ending(&self.reading, &snapshot.display_surface, &surface) {
+        if grammar::breaks_ending(&self.reading, &snapshot.display_surface, &surface)
+            || live_conversion::breaks_boundary(
+                &self.dictionary,
+                &snapshot.resolved_reading,
+                &snapshot.display_surface,
+                &surface,
+            )
+        {
             return None;
         }
         let applied_generation = next_live_generation();
@@ -5466,6 +5473,13 @@ impl SlimeEngine {
             return Some(reading.clone());
         }
         let (prefix, tail) = live_conversion::nasal_tail(reading, &preview.surface)?;
+        if live_conversion::complete_demonstrative(&self.dictionary, reading, &preview.surface)
+            && self
+                .dictionary
+                .is_common_counter(tail, &preview.surface[prefix.len()..])
+        {
+            return None;
+        }
         Some(joined_live_surface(prefix, tail))
     }
 
@@ -5697,14 +5711,22 @@ impl SlimeEngine {
     // A speculative n adds no evidence when it stays literal or turns
     // a completed kanji word into a katakana fragment (代表者 → 代表シャン).
     fn keep_preview_before_pending_n(&self, previous: Option<&LivePreview>) -> bool {
-        let (Some(old), Some(new)) = (previous, self.live_preview.as_ref()) else {
+        let Some(new) = self.live_preview.as_ref() else {
             return false;
         };
-        self.romaji.pending() == "n"
-            && old.reading == self.reading
-            && old.surface.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
+        if self.romaji.pending() != "n" || previous.is_some_and(|old| old.reading != self.reading) {
+            return false;
+        }
+        let shown = previous.map_or(self.reading.as_str(), |old| old.surface.as_str());
+        if new.surface.ends_with('ン')
+            && live_conversion::may_take_particle(&self.dictionary, &self.reading, shown)
+        {
+            return true;
+        }
+        previous.is_some()
+            && shown.chars().count() >= MINIMUM_LIVE_STABLE_PREFIX_CHARACTERS
             && (new.surface.ends_with('ん')
-                || (new.surface.ends_with('ン') && old.surface.ends_with(is_kanji_character)))
+                || (new.surface.ends_with('ン') && shown.ends_with(is_kanji_character)))
     }
 
     fn refresh_live_preview(&mut self) {
@@ -7532,7 +7554,9 @@ impl SlimeEngine {
             {
                 return true;
             }
-            if self.finished_phrase_tail(reading, &shown, suggestions) {
+            if live_conversion::complete_demonstrative(&self.dictionary, reading, &shown)
+                || self.finished_phrase_tail(reading, &shown, suggestions)
+            {
                 return true;
             }
         }
@@ -11485,8 +11509,68 @@ mod tests {
     }
 
     #[test]
+    fn demonstrative_survives_pending_romaji_and_commits_the_visible_noun() {
+        for delayed in [false, true] {
+            for ending in ["n", "nn"] {
+                let mut engine = live_test_engine();
+                engine.set_delayed_live_ranking_available(delayed);
+                for (keys, expected) in [
+                    ("atokono", "あとこの"),
+                    ("m", "あとこのm"),
+                    ("a", "あとこのま"),
+                    ("s", "あとこのまs"),
+                    ("h", "あとこのまsh"),
+                    ("i", "あとこのまし"),
+                    (ending, "あとこのマシン"),
+                ] {
+                    type_text(&mut engine, keys);
+                    assert_eq!(
+                        engine.snapshot().preedit,
+                        expected,
+                        "{keys}, delayed={delayed}"
+                    );
+                }
+                assert!(
+                    engine
+                        .handle(InputEvent::Enter)
+                        .contains(&SlimeAction::Commit("あとこのマシン".into()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn noun_boundaries_reopen_for_real_inflections_and_other_word_senses() {
+        for (reading, expected) in [
+            ("あとこのまま", "あとこのまま"),
+            ("あとこのましんでさぎょ", "あとこのマシンでさぎょ"),
+            ("あとこのましんでさぎょうする", "あとこのマシンで作業する"),
+            ("あとこのましんのせってい", "あとこのマシンの設定"),
+            ("あとあのましん", "あとあのマシン"),
+            ("あとこのまうす", "あとこのマウス"),
+            ("あとこのみせ", "あとこの店"),
+            ("つぎにこのはなし", "次にこの話"),
+            ("このままがこのましい", "このままが好ましい"),
+            ("このましくない", "好ましくない"),
+            ("このまない", "好まない"),
+            ("このまれる", "好まれる"),
+            ("このむ", "好む"),
+            ("わたしのこのみ", "私の好み"),
+            ("このみがある", "好みがある"),
+            ("そのしつ", "そのしつ"),
+            ("sonoshitsumonnno", "その質問の"),
+            ("そのしんさ", "その審査"),
+        ] {
+            let mut engine = live_test_engine();
+            type_text(&mut engine, reading);
+            assert_eq!(engine.snapshot().preedit, expected, "{reading}");
+        }
+    }
+
+    #[test]
     fn pending_romaji_preserves_the_display_until_the_syllable_resolves() {
         for (partial, shown, rest, completed) in [
+            ("naokonosain", "なおこのさいn", "i", "なおこの際に"),
             ("kyouhan", "今日はn", "aniwo", "今日は何を"),
             (
                 "kyoujuunidaihyoushan",

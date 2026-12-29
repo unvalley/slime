@@ -312,19 +312,32 @@ impl SlimeEngine {
         Some((surface, stop))
     }
 
+    fn can_preview_sentence(&self) -> bool {
+        self.preferences.live_conversion
+            && !self.preferences.private_mode
+            && !self.live_preview_suppressed
+            && self.settled.is_none()
+            && self.transformed_surface.is_none()
+            && !self.edit.blocks_ranking()
+            && (MIN_READING_BYTES..=85 * 3).contains(&self.reading.len())
+    }
+
+    fn can_rank_sentence_reading(&self, reading: &str) -> bool {
+        reading
+            .chars()
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー' | '、'))
+            && !self.live_ranking_target_is_personalized(reading)
+            && !self
+                .user_data
+                .has_personalization_in_reading(reading, false)
+    }
+
     pub(super) fn refresh_sentence(&mut self) {
         let Some(model) = self.sentence_model else {
             return;
         };
         let old = self.sentence_preview.take();
-        if !self.preferences.live_conversion
-            || self.preferences.private_mode
-            || self.live_preview_suppressed
-            || self.settled.is_some()
-            || self.transformed_surface.is_some()
-            || self.edit.blocks_ranking()
-            || !(MIN_READING_BYTES..=85 * 3).contains(&self.reading.len())
-        {
+        if !self.can_preview_sentence() {
             return;
         }
         // Pending consonants and terminal punctuation do not supply
@@ -336,17 +349,23 @@ impl SlimeEngine {
             return;
         }
         let reading = self.resolved_reading();
-        if !reading
-            .chars()
-            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー' | '、'))
-            || self.live_ranking_target_is_personalized(&reading)
-            || self
-                .user_data
-                .has_personalization_in_reading(&reading, false)
-        {
+        if !self.can_rank_sentence_reading(&reading) {
             return;
         }
         let base = self.tail_preedit();
+        // The previous sentence preview may end in a provisional fragment.
+        // Retaining it would append raw kana to that fragment (件きゅう)
+        // even when both the new proposal and the lattice agree on 研究.
+        if old.as_ref().is_some_and(|last| {
+            super::live_conversion::completes_visible_noun(
+                &self.dictionary,
+                &reading,
+                &base,
+                &last.visible.surface,
+            )
+        }) {
+            return;
+        }
         let Some((surface, stop)) = self.sentence_candidate(model, &reading, &base, old.is_none())
         else {
             return;
@@ -374,7 +393,13 @@ impl SlimeEngine {
         // The last forward log probability estimates a sentence break.
         // At weak boundaries wait for agreement on the next kana, unless
         // the dictionary confirms a multi-kana word at the right edge.
-        let visible = if grammar::breaks_ending(&proposal.reading, &base, &proposal.surface) {
+        let visible = if grammar::breaks_ending(&proposal.reading, &base, &proposal.surface)
+            || super::live_conversion::breaks_boundary(
+                &self.dictionary,
+                &proposal.reading,
+                &base,
+                &proposal.surface,
+            ) {
             LiveStablePrefix {
                 reading: proposal.reading.clone(),
                 surface: base,

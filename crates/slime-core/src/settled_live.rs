@@ -175,6 +175,7 @@ impl SlimeEngine {
         let before = self.tail_preedit();
         if surface == reading
             || super::grammar::breaks_ending(&reading, &before, surface)
+            || super::live_conversion::breaks_boundary(&self.dictionary, &reading, &before, surface)
             || self.prefer_visible_sentence(&before, surface)
         {
             return Vec::new();

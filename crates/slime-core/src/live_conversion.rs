@@ -1,3 +1,7 @@
+mod demonstrative;
+pub(crate) use demonstrative::{
+    complete as complete_demonstrative, completes_visible_noun, may_take_particle,
+};
 use slime_converter::{Conversion, Dictionary};
 
 use crate::UserData;
@@ -114,6 +118,19 @@ pub(crate) struct PreferredSurfaces<'a> {
     pub(crate) recent: Option<&'a str>,
     pub(crate) contextual: Option<&'a str>,
     pub(crate) neural: Option<&'a str>,
+}
+
+impl<'a> PreferredSurfaces<'a> {
+    fn resolve(self, user_data: &'a UserData, reading: &str, use_history: bool) -> Option<&'a str> {
+        let learned =
+            if use_history && reading.chars().count() >= MINIMUM_PERSONALIZED_READING_CHARACTERS {
+                self.recent
+                    .or_else(|| user_data.repeated_live_phrase_surface(reading))
+            } else {
+                None
+            };
+        learned.or(self.contextual).or(self.neural)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -842,6 +859,67 @@ pub(crate) fn nasal_tail<'a>(reading: &'a str, surface: &'a str) -> Option<(&'a 
     .then_some((prefix, tail))
 }
 
+// The sentence model and delayed ranking must respect the same
+// provisional boundaries as the immediate dictionary pass.
+pub(crate) fn breaks_boundary(
+    dictionary: &Dictionary,
+    reading: &str,
+    shown: &str,
+    proposed: &str,
+) -> bool {
+    if reading.ends_with(joins_previous_kana)
+        && let Some((start, _)) = reading.char_indices().rev().nth(2)
+        && let Some(prefix) = shown.strip_suffix(&reading[start..])
+        && prefix.ends_with(crate::is_live_boundary_particle_character)
+        && let Some(pair) = proposed.strip_prefix(prefix)
+        && pair.chars().count() == 2
+        && pair.chars().all(is_kanji)
+        && dictionary.has_word_completion(&reading[start..])
+        && !dictionary.has_exact_entry(&reading[start..], pair)
+    {
+        return true;
+    }
+    demonstrative::breaks_boundary(dictionary, reading, shown, proposed)
+}
+
+// Two single-mora kanji are very weak evidence when the last kana only
+// just joined the preceding one (さぎょ → 差魚). Preserve the earlier
+// phrase and wait for the compound instead of flashing both fragments.
+fn unfinished_compound(
+    dictionary: &Dictionary,
+    reading: &str,
+    best: &Conversion,
+    previous: Option<&str>,
+) -> Option<Decision> {
+    let last = reading.chars().next_back()?;
+    if !joins_previous_kana(last) {
+        return None;
+    }
+    let [.., a, b] = best.segments.as_slice() else {
+        return None;
+    };
+    if ![a, b].iter().all(|s| {
+        single_mora(&s.reading) && s.surface.chars().count() == 1 && s.surface.ends_with(is_kanji)
+    }) {
+        return None;
+    }
+    let start = reading
+        .len()
+        .checked_sub(a.reading.len() + b.reading.len())?;
+    let tail = &reading[start..];
+    let prefix = best
+        .surface
+        .strip_suffix(&b.surface)?
+        .strip_suffix(&a.surface)?;
+    if !prefix.ends_with(crate::is_live_boundary_particle_character)
+        || previous.is_some_and(|s| !s.starts_with(prefix))
+        || !dictionary.has_word_completion(tail)
+    {
+        return None;
+    }
+    Some(Decision::ProtectedLiteral(format!("{prefix}{tail}")))
+}
+
 pub(crate) fn decide(
     dictionary: &Dictionary,
     user_data: &UserData,
@@ -855,17 +933,7 @@ pub(crate) fn decide(
         return dictionary_override(reading, surface, display.stable);
     }
 
-    let personalized_surface =
-        if use_history && reading.chars().count() >= MINIMUM_PERSONALIZED_READING_CHARACTERS {
-            preferred
-                .recent
-                .or_else(|| user_data.repeated_live_phrase_surface(reading))
-        } else {
-            None
-        };
-    let preferred_surface = personalized_surface
-        .or(preferred.contextual)
-        .or(preferred.neural);
+    let preferred_surface = preferred.resolve(user_data, reading, use_history);
     if let Some(prefix) = display.marked_prefix
         && preferred_surface.is_none()
         && let Some(predicate) = case_particle_predicate(dictionary, reading, prefix)
@@ -876,6 +944,13 @@ pub(crate) fn decide(
     let Some(best) = conversions.first() else {
         return Decision::Literal;
     };
+    if preferred_surface.is_none()
+        && let Some(decision) =
+            demonstrative::decide(dictionary, reading, &conversions, display.previous)
+                .or_else(|| unfinished_compound(dictionary, reading, best, display.previous))
+    {
+        return decision;
+    }
     if best.surface == reading && preferred.contextual.is_none() {
         if dictionary.is_kana_greeting(reading) {
             return Decision::ProtectedLiteral(reading.to_owned());

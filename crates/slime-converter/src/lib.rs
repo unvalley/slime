@@ -2919,6 +2919,73 @@ impl Dictionary {
         matches
     }
 
+    /// Conjunctions and adverbs form a natural break before a noun phrase.
+    #[must_use]
+    pub fn is_discourse_lead(&self, reading: &str, surface: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |e| {
+            found |= e.surface == surface
+                && (matches!(e.left_id, 1852 | 2593) || (e.left_id == 12 && surface == reading));
+        });
+        found
+    }
+
+    /// These nouns can take a following case particle such as に.
+    #[must_use]
+    pub fn has_adverbial_noun(&self, reading: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |entry| {
+            found |= entry.left_id == 1909 && entry.word_cost <= 5500;
+        });
+        found
+    }
+
+    /// Incomplete godan and adjective forms can absorb a preceding determiner.
+    #[must_use]
+    pub fn is_predicate_stem(&self, reading: &str, surface: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |e| {
+            found |= e.surface == surface && matches!(e.left_id, 839 | 2391 | 2461);
+        });
+        found
+    }
+
+    /// A low-cost counter can stand alone as the head of a noun phrase.
+    #[must_use]
+    pub fn is_common_counter(&self, reading: &str, surface: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |e| {
+            found |=
+                e.surface == surface && matches!(e.left_id, 1852..=1899) && e.word_cost <= 1000;
+        });
+        if !found {
+            return false;
+        }
+        let paths = self.convert_n_best(reading, 2);
+        paths.first().is_some_and(|p| {
+            p.surface == surface && paths.get(1).is_none_or(|r| r.cost - p.cost >= 1000)
+        })
+    }
+
+    /// An independent noun, including counters such as 本 and 店.
+    #[must_use]
+    pub fn is_attributive_noun(&self, reading: &str, surface: &str) -> bool {
+        if surface == reading || reading.chars().nth(1).is_none() {
+            return false;
+        }
+        let loan = is_full_katakana_surface(surface);
+        let short = surface.chars().nth(2).is_none();
+        let mut found = false;
+        self.for_each_exact(reading, |e| {
+            found |= e.surface == surface
+                && (matches!(e.left_id, MOZC_VERBAL_NOUN_POS_ID..=1899)
+                    || (matches!(e.left_id, 1920 | 1929) && loan && !short))
+                && e.word_cost <= 5500
+                && !(loan && short && e.word_cost > 3800);
+        });
+        found
+    }
+
     /// Returns whether an exact reading-surface pair is already present.
     ///
     /// Supplemental dictionary builders use this to avoid reintroducing base

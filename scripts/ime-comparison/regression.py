@@ -113,6 +113,48 @@ def check_homophones(engine):
     print(2 * len(phrases), "contextual homophone conversions passed")
 
 
+def check_phonetic_tails(engine):
+    # Score the high-accuracy path at each key. Checking Space alone misses
+    # a stale katakana prefix, including after an explicit second n.
+    checks = [
+        ("さらにてっていてきに", "さらに徹底的に", "かいぜん", "改善"),
+        ("てっていてきに", "徹底的に", "けんとう", "検討"),
+        ("てっていてきに", "徹底的に", "はんだん", "判断"),
+        ("ここからさらに", "ここからさらに", "かいぜん", "改善"),
+        ("こんごさらに", "今後さらに", "かいぜん", "改善"),
+        ("もんだいてんを", "問題点を", "かいぜん", "改善"),
+        ("げんじょうを", "現状を", "かいぜん", "改善"),
+        ("こんかいの", "今回の", "せいしゃいん", "正社員"),
+    ]
+    for kana, word in [("しゃしん", "写真"), ("てじゅん", "手順"), ("ていあん", "提案"),
+                       ("かいとう", "回答"), ("しょるい", "書類"), ("しんせい", "申請")]:
+        checks.append(("あたらしくなった", "新しくなった", kana, word))
+    for left, lead, kana, word in checks:
+        for keys in (left + kana, romaji(left + kana)):
+            values = trace(engine, keys)
+            if values[-1] != lead + word:
+                raise AssertionError((keys, values[-5:]))
+    for keys in ("saranitetteitekinikaizen", "saranitetteitekinikaizenn",
+                 "saranitetteitekinikaizennsuru", "saranitetteitekinikaizenshitehoshii"):
+        values = trace(engine, keys)
+        if any("カイゼ" in s for s in values) or not values[-1].startswith("さらに徹底的に改善"):
+            raise AssertionError((keys, values[-12:]))
+    controls = [
+        ("こだいえじぷとのひじゅつ", "古代エジプトの秘術", ("の日", "ヒジュ")),
+        ("たけなかしげみつのこ", "竹中重光の子", ()),
+        ("きのつよそうなおんなのこ", "気の強そうな女の子", ()),
+        ("このりもこんはこんぱくと", "このリモコンはコンパクト", ("魂魄",)),
+        ("しゃかいほしょうせいどのかいぜん", "社会保障制度の改善", ("カイゼ", "精度")),
+        ("かいぜる", "カイゼル", ("改善",)),
+        ("かいぜりん", "カイゼリン", ("改善",)),
+    ]
+    for reading, expected, rejected in controls:
+        values = trace(engine, romaji(reading))
+        if values[-1] != expected or any(word in value for value in values for word in rejected):
+            raise AssertionError((reading, values[-12:]))
+    print(2 * len(checks) + 4 + len(controls), "phonetic tail checks passed")
+
+
 def check_time_expressions(engine):
     hours = "れい いち に さん よ ご ろく しち はち く じゅう じゅういち じゅうに".split()
     expressions = [
@@ -186,6 +228,7 @@ def main():
     check_phrases(current)
     check_live_context(current)
     check_homophones(current)
+    check_phonetic_tails(current)
     check_completion_boundaries(current)
     check_time_expressions(current)
     if args.baseline_bundle:

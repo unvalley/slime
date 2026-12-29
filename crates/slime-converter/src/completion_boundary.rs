@@ -96,6 +96,60 @@ impl Base {
 }
 
 impl Dictionary {
+    /// The caller has aligned one kana to one kanji after a particle.
+    /// Keep low-cost independent readings such as 子 and 手.
+    #[must_use]
+    pub fn weak_single_kanji(&self, reading: &str, surface: &str) -> bool {
+        let mut cost = None;
+        self.for_each_exact(reading, |entry| {
+            // Inflection and suffix costs do not measure independent nouns.
+            if entry.surface == surface && matches!(entry.left_id, 1841..=1931) {
+                cost = Some(cost.map_or(entry.word_cost, |c: i32| c.min(entry.word_cost)));
+            }
+        });
+        cost.is_some_and(|c| c > 1000)
+    }
+
+    /// Resolve an isolated kana tail only when there is one clear spelling.
+    /// Names and other close contenders prevent an automatic choice.
+    #[must_use]
+    pub fn unambiguous_compound(&self, reading: &str) -> Option<&'static str> {
+        let mut candidate = None;
+        let mut ambiguous = false;
+        self.bundled?.for_each_exact(reading, |e| {
+            if e.word_cost > 5000 || e.surface == reading {
+                return;
+            }
+            if e.word_cost <= 4000
+                && matches!(e.left_id, 1841 | 1851 | 1931)
+                && e.surface.chars().nth(1).is_some()
+                && e.surface.chars().all(is_ideographic_character)
+                && candidate.is_none_or(|word| word == e.surface)
+            {
+                candidate = Some(e.surface);
+            } else {
+                ambiguous = true;
+            }
+        });
+        candidate.filter(|_| !ambiguous)
+    }
+
+    /// A common kanji compound can displace a speculative transliteration
+    /// on the next kana. Limit the search to that single step.
+    #[must_use]
+    pub fn has_competing_compound(&self, prefix: &str) -> bool {
+        let mut found = false;
+        if let Some(dict) = self.bundled {
+            dict.visit_completions(prefix, 1, |_, e| {
+                found |= matches!(e.left_id, 1841 | 1851 | 1931)
+                    && e.word_cost <= 5800
+                    && e.surface.chars().nth(1).is_some()
+                    && e.surface.chars().all(is_ideographic_character);
+            });
+        }
+        found
+    }
+
     /// A whole phrase may start with an inflected verb or contain a
     /// particle. Its final POS decides whether the predicate is complete,
     /// even when the suggestion came from a shorter suffix lookup.

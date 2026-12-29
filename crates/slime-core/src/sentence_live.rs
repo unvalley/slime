@@ -198,6 +198,9 @@ impl SentenceModel {
 pub(super) struct SentencePreview {
     pub(super) visible: LiveStablePrefix,
     proposal: LiveStablePrefix,
+    // A local spelling repair is display-only. The sentence ranker's
+    // agreement and deferral checks must keep using its own hypotheses.
+    repaired: Option<LiveStablePrefix>,
 }
 
 fn ends_in_kanji_pair(surface: &str) -> bool {
@@ -232,6 +235,15 @@ fn confirms_compound(
 }
 
 impl SentencePreview {
+    fn appends_single_kanji(&self, proposal: &LiveStablePrefix) -> bool {
+        !self.visible.surface.ends_with(super::is_kanji_character)
+            && proposal.reading.len() == self.visible.reading.len() + 'あ'.len_utf8()
+            && proposal
+                .surface
+                .strip_prefix(&self.visible.surface)
+                .is_some_and(|s| s.chars().count() == 1 && s.ends_with(super::is_kanji_character))
+    }
+
     // After a predicate and a particle have established a formal noun,
     // later context may improve the rest of the sentence without changing
     // its kana spelling. Never replace a lexical noun or part of a compound.
@@ -308,6 +320,121 @@ impl SlimeEngine {
         if model.is_none() {
             self.sentence_preview = None;
         }
+    }
+
+    // The sentence model can give a rare transliteration a high stop
+    // probability (かいぜ → カイゼ). Don't seal that spelling while
+    // the incremental decoder still has an unfinished dictionary prefix.
+    fn speculative_tail<'a>(&self, p: &'a LiveStablePrefix) -> Option<(&'a str, &'a str)> {
+        let lead = p.surface.trim_end_matches(super::is_katakana_character);
+        let kana = &p.surface[lead.len()..];
+        if kana.len() < 2 * 'あ'.len_utf8() || !lead.ends_with(super::is_likely_particle_character)
+        {
+            return None;
+        }
+        let split = p.reading.len().checked_sub(kana.len())?;
+        let tail = p.reading.get(split..)?;
+        (p.reading[..split].ends_with(lead.chars().next_back()?)
+            && tail.chars().all(super::is_hiragana)
+            && super::katakana_candidate(tail) == kana
+            && !self.dictionary.common_noun_tail(tail, kana)
+            && (self.dictionary.has_competing_compound(tail)
+                || (tail.len() == 2 * 'あ'.len_utf8()
+                    && self
+                        .dictionary
+                        .unambiguous_compound(&format!("{tail}ん"))
+                        .is_some())))
+        .then_some((lead, tail))
+    }
+
+    fn phonetic_repair(
+        &self,
+        last: &LiveStablePrefix,
+        base: &super::LivePreview,
+    ) -> Option<String> {
+        if !super::is_one_kana_extension(&last.reading, &base.reading) {
+            return None;
+        }
+        if self.resolves_phonetic_tail(last, base) {
+            return Some(base.surface.clone());
+        }
+        // A disagreement earlier in the sentence should not force the
+        // prefix to change. Only replace the aligned word after a particle.
+        let (lead, tail) = self.speculative_tail(last)?;
+        let word = &base.reading[last.reading.len() - tail.len()..];
+        if let Some(noun) = self.dictionary.unambiguous_compound(word) {
+            return Some(format!("{lead}{noun}"));
+        }
+        None
+    }
+
+    // The sentence preview can lag several keys behind. Only reopen the
+    // exact suffix that the incremental decoder has now resolved, keeping
+    // the prefix shared by the two paths intact.
+    fn resolves_phonetic_tail(
+        &self,
+        last: &LiveStablePrefix,
+        preview: &super::LivePreview,
+    ) -> bool {
+        let old = last.surface.as_str();
+        let Some(new_kana) = preview.reading.chars().next_back() else {
+            return false;
+        };
+        let katakana = old.ends_with(super::is_katakana_character);
+        if !katakana && (new_kana != 'ん' || !old.ends_with(super::is_hiragana)) {
+            return false;
+        }
+        let lead = if katakana {
+            old.trim_end_matches(super::is_katakana_character)
+        } else {
+            let stem = old.trim_end_matches(super::is_hiragana);
+            let tail = &old[stem.len()..];
+            if tail.len() != 2 * 'あ'.len_utf8() || !last.reading.ends_with(tail) {
+                return false;
+            }
+            stem
+        };
+        let surface = &preview.surface;
+        // A compound may include a single preceding ideograph (生 + シャイ)
+        // or the model may have consumed the particle (に + むえ → ニムエ).
+        let protected = lead.strip_suffix(super::is_kanji_character).unwrap_or(lead);
+        if !surface.starts_with(protected) {
+            return false;
+        }
+        if !ends_in_kanji_pair(surface) {
+            return false;
+        }
+        // A partial loanword can also precede a name (エカテリンブルク).
+        // Only trust a full compound that shares its left boundary with
+        // the provisional text. Do not consume part of the previous word.
+        surface.char_indices().rev().skip(1).take(3).any(|(i, _)| {
+            let (prefix, word) = surface.split_at(i);
+            if i < protected.len()
+                || !word.chars().all(super::is_kanji_character)
+                || !(old.starts_with(prefix)
+                    || (prefix.strip_suffix(super::is_likely_particle_character) == Some(lead)
+                        && old.starts_with(&super::katakana_candidate(prefix))))
+            {
+                return false;
+            }
+            preview
+                .reading
+                .char_indices()
+                .rev()
+                .skip(2)
+                .take(6)
+                .any(|(start, _)| {
+                    let reading = &preview.reading[start..];
+                    self.dictionary.common_noun_tail(reading, word)
+                        || self.dictionary.is_common_completion_base(reading, word)
+                        || (prefix.ends_with(super::is_likely_particle_character)
+                            && self.dictionary.has_exact_entry(reading, word)
+                            && !self.dictionary.has_surface_continuation(
+                                reading,
+                                &super::katakana_candidate(reading),
+                            ))
+                })
+        })
     }
 
     fn sentence_candidate(
@@ -415,6 +542,39 @@ impl SlimeEngine {
     }
 
     pub(super) fn refresh_sentence(&mut self) {
+        let previous = self
+            .sentence_preview
+            .as_mut()
+            .and_then(|p| p.repaired.take());
+        self.rank_sentence();
+        let Some(sentence) = &self.sentence_preview else {
+            return;
+        };
+        let visible = &sentence.visible;
+        // Keep the completed noun only while the same stale sentence
+        // prefix is being extended. A fresh hypothesis supersedes it.
+        let repair = previous
+            .filter(|fixed| {
+                super::is_one_kana_extension(&visible.reading, &fixed.reading)
+                    && self.reading.starts_with(&fixed.reading)
+            })
+            .or_else(|| {
+                let base = self.live_preview.as_ref()?;
+                if self.romaji.pending() != "nn" && self.reading != base.reading {
+                    return None;
+                }
+                self.phonetic_repair(visible, base)
+                    .map(|surface| LiveStablePrefix {
+                        reading: base.reading.clone(),
+                        surface,
+                    })
+            });
+        if let Some(sentence) = &mut self.sentence_preview {
+            sentence.repaired = repair;
+        }
+    }
+
+    fn rank_sentence(&mut self) {
         let Some(model) = self.sentence_model else {
             return;
         };
@@ -461,13 +621,9 @@ impl SlimeEngine {
         // ideograph after a complete word (e.g. ...るひ → ...る日).
         // Keep the previous proposal too, so the next key cannot promote
         // this rejected fragment via the agreement check below.
-        if let Some(p) = prior.as_ref()
-            && !p.visible.surface.ends_with(super::is_kanji_character)
-            && proposal.reading.len() == p.visible.reading.len() + 'あ'.len_utf8()
-            && proposal
-                .surface
-                .strip_prefix(&p.visible.surface)
-                .is_some_and(|s| s.chars().count() == 1 && s.ends_with(super::is_kanji_character))
+        if prior
+            .as_ref()
+            .is_some_and(|p| p.appends_single_kanji(&proposal))
         {
             self.sentence_preview = prior;
             return;
@@ -525,11 +681,46 @@ impl SlimeEngine {
                 surface: base,
             }
         };
-        self.sentence_preview = Some(SentencePreview { visible, proposal });
+        self.sentence_preview = Some(SentencePreview {
+            visible,
+            proposal,
+            repaired: None,
+        });
     }
 
     pub(super) fn sentence_display(&self) -> Option<String> {
-        let p = &self.sentence_preview.as_ref()?.visible;
+        let sentence = self.sentence_preview.as_ref()?;
+        let p = sentence.repaired.as_ref().unwrap_or(&sentence.visible);
+        if self.romaji.pending() == "n"
+            && let Some(base) = self.live_preview.as_ref()
+            && let Some(repaired) = self.phonetic_repair(p, base)
+        {
+            return Some(repaired);
+        }
+        if let Some((lead, tail)) = self.speculative_tail(p)
+            && let Some(suffix) = self.reading.strip_prefix(&p.reading)
+        {
+            return Some(format!("{lead}{tail}{suffix}{}", self.romaji.preview()));
+        }
+        // One kana past a particle is a weak boundary (のひ → の日 → の秘術).
+        // Keep established dictionary words crossing it, such as 女の子.
+        if self.reading == p.reading
+            && let Some(lead) = p.surface.strip_suffix(super::is_kanji_character)
+            && let Some(link) = lead
+                .chars()
+                .next_back()
+                .filter(|&c| super::is_likely_particle_character(c))
+            && let Some((start, kana)) = p.reading.char_indices().next_back()
+            && p.reading[..start].ends_with(link)
+            && self
+                .dictionary
+                .weak_single_kanji(&p.reading[start..], &p.surface[lead.len()..])
+            && !self
+                .dictionary
+                .has_sentence_word_tail(&p.reading, &p.surface)
+        {
+            return Some(format!("{lead}{kana}{}", self.romaji.preview()));
+        }
         if self.romaji.pending() == "nn" && p.reading == self.resolved_reading() {
             return Some(p.surface.clone());
         }
@@ -587,6 +778,7 @@ mod tests {
             surface: "満足いく仕上がり".to_owned(),
         };
         engine.sentence_preview = Some(SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         });
@@ -600,6 +792,7 @@ mod tests {
             surface: "やはり中世".into(),
         };
         let mut p = SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         };
@@ -624,6 +817,7 @@ mod tests {
             surface: "著作権は北海".into(),
         };
         let p = SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         };
@@ -642,6 +836,7 @@ mod tests {
             surface: "彼の切封".into(),
         };
         let p = SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         };
@@ -655,6 +850,7 @@ mod tests {
     #[test]
     fn weak_suffix_must_confirm_a_distant_rewrite() {
         let mut p = SentencePreview {
+            repaired: None,
             visible: LiveStablePrefix {
                 reading: "めにゅーはかいせんづくし".into(),
                 surface: "メニューは海鮮づくし".into(),
@@ -681,6 +877,7 @@ mod tests {
             surface: "日本語のにゅうりょく".into(),
         };
         let p = SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         };
@@ -698,6 +895,7 @@ mod tests {
             surface: "帰ったときに".into(),
         };
         let p = SentencePreview {
+            repaired: None,
             proposal: visible.clone(),
             visible,
         };

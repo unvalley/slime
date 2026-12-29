@@ -77,6 +77,50 @@ def check_live_context(engine):
     print(len(checks) + len(endings), "live context checks passed")
 
 
+def check_time_expressions(engine):
+    hours = "れい いち に さん よ ご ろく しち はち く じゅう じゅういち じゅうに".split()
+    expressions = [
+        ("きゅうか", "休暇"), ("きゅうけい", "休憩"), ("きゅうしん", "休診"),
+        ("きゅうぎょう", "休業"), ("きゅうかん", "休館"), ("きゅうこう", "休校"),
+    ]
+    for number, hour in enumerate(hours):
+        expressions.extend([(hour + "じ", f"{number}時"), (hour + "じはん", f"{number}時半")])
+    count = 0
+    for prefix, lead in (("", ""), ("あしたの", "明日の")):
+        for period, label in (("ごぜん", "午前"), ("ごご", "午後")):
+            for reading, word in expressions:
+                keys = romaji(prefix + period + reading)
+                expected = lead + label + word
+                observed = engine.replay(keys)
+                if observed != (expected, expected):
+                    raise AssertionError((keys, expected, observed))
+                count += 1
+    print(count, "time expressions passed")
+
+
+def check_completion_boundaries(engine):
+    for kana in ("ありえな", "ありえない", "これじゃない", "あしがおもい",
+                 "とてもおもい", "ごごきゅうかをしんせい"):
+        for keys in (kana, romaji(kana)):
+            menu = engine.replay(keys, candidates=True)
+            if menu:
+                raise AssertionError((keys, menu))
+    for prefix, expected in (("ごご", "午後"), ("ごぜん", "午前")):
+        for partial in ("きゅ", "きゅう"):
+            for keys in (prefix + partial, romaji(prefix + partial)):
+                menu = engine.replay(keys, candidates=True, tab=True)
+                if menu[:1] != [expected + "休暇"]:
+                    raise AssertionError((keys, menu))
+        for keys in (prefix + "きゅうか", romaji(prefix + "きゅうか")):
+            live, space = engine.replay(keys)
+            if (live, space) != (expected + "休暇",) * 2 or engine.replay(keys, candidates=True):
+                raise AssertionError((keys, live, space))
+    for keys, expected in (("gogoichini", "5512"), ("gogokyuuenn", "559円")):
+        if engine.replay(keys)[1] != expected:
+            raise AssertionError((keys, expected))
+    print("Predicate, time and number completion checks passed")
+
+
 def compare_updates(previous, current, inputs, report):
     report.parent.mkdir(parents=True, exist_ok=True)
     total = changed = 0
@@ -105,6 +149,8 @@ def main():
     current = Slime.installed(args.bundle)
     check_phrases(current)
     check_live_context(current)
+    check_completion_boundaries(current)
+    check_time_expressions(current)
     if args.baseline_bundle:
         compare_updates(Slime.installed(args.baseline_bundle), current, cases("general"), args.report)
 

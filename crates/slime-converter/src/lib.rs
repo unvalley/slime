@@ -2651,6 +2651,20 @@ impl Dictionary {
                 .any(|layer| layer.word_prefixes.contains(prefix))
     }
 
+    /// Can the new reading still complete a word with the visible spelling?
+    /// Check short continuations in place without constructing a candidate list.
+    #[must_use]
+    pub fn has_surface_continuation(&self, reading: &str, surface: &str) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        let mut found = false;
+        dict.visit_completions(reading, 3, |_, entry| {
+            found |= entry.surface.starts_with(surface) && entry.surface.len() > surface.len();
+        });
+        found
+    }
+
     /// Check for a competing adverb without allocating or ranking suggestions.
     #[must_use]
     pub fn has_competing_adverb(&self, prefix: &str, head: &str) -> bool {

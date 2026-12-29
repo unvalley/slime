@@ -36,23 +36,39 @@ def main():
     parser.add_argument("--baseline-bundle", type=Path, required=True)
     parser.add_argument("--bundle", type=Path, default=Path.home() / "Library/Input Methods/Slime.app")
     parser.add_argument("--output", type=Path, default=OUTPUT / "transitions.tsv")
+    parser.add_argument("--strict", action="store_true",
+                        help="Fail on any lost exact match or sentence with more transient rewrites")
     args = parser.parse_args()
     engines = [Slime.installed(path) for path in (args.baseline_bundle, args.bundle)]
     totals = [Counter(), Counter()]
+    paired = Counter()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f, delimiter="\t")
         writer.writerow(["keys", "engine", "position", "kind", "old", "new", "later"])
         for keys, _, expected in cases("general"):
+            results = []
             for engine, name, counts in zip(engines, ("previous", "current"), totals, strict=True):
                 values = trace(engine, keys)
                 counts["keys"] += len(keys)
-                counts["exact"] += values[-1] == expected
+                exact = values[-1] == expected
+                counts["exact"] += exact
+                transient = 0
                 for index, kind, old, new, later in changes(values):
                     counts[kind] += 1
+                    transient += kind in ("reverted", "changed_again")
                     writer.writerow([keys, name, index, kind, old, new, later])
+                results.append((exact, transient))
+            (was_exact, before), (is_exact, after) = results
+            paired["gained"] += is_exact and not was_exact
+            paired["lost"] += was_exact and not is_exact
+            paired["fewer_rewrites"] += after < before
+            paired["more_rewrites"] += after > before
+    print("paired sentences", dict(paired))
     print("previous", dict(totals[0]))
     print("current", dict(totals[1]))
+    if args.strict and (paired["lost"] or paired["more_rewrites"]):
+        raise SystemExit("Review individual sentence regressions")
     if (totals[1]["exact"] < totals[0]["exact"] or
             totals[1]["reverted"] > totals[0]["reverted"] or
             totals[1]["changed_again"] > totals[0]["changed_again"]):

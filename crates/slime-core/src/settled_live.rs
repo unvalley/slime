@@ -56,8 +56,18 @@ impl SlimeEngine {
             .map(|(c, _)| c.len_utf8())
             .sum::<usize>();
         let changed = &surface[offset..];
-        let speculative = self.romaji.pending() == "n"
-            && tail.is_empty()
+        let pending_n = self.romaji.pending() == "n" && tail.is_empty();
+        // A single n may start に or の. A low-frequency alternative
+        // alone is not enough to displace an established noun.
+        let weak_noun_swap = pending_n
+            && offset == 0
+            && surface.ends_with(super::is_kanji_character)
+            && self.dictionary.is_common_completion_base(reading, surface)
+            && self.live_preview.as_ref().is_some_and(|p| {
+                p.reading.ends_with('ん')
+                    && !self.dictionary.is_common_completion_base(&p.reading, new)
+            });
+        let speculative = pending_n
             // Completing a compound (変化 → 変換) is evidence.
             // Swapping the first character after a particle isn't.
             && (new.ends_with('ン') && changed.contains(super::is_kanji_character)
@@ -67,7 +77,16 @@ impl SlimeEngine {
         let rollback = changed.chars().nth(4).is_some()
             && changed.contains(super::is_live_converted_character)
             && !new[offset..].contains(super::is_live_converted_character);
-        if speculative || rollback {
+        // If one new kana temporarily leaves the lattice without any
+        // conversion, keep a complete dictionary word for that single
+        // step. A competing conversion or the next kana releases it.
+        let short_gap = new == self.reading
+            && super::is_one_kana_extension(reading, &self.reading)
+            && surface.chars().nth(1).is_some()
+            && surface.ends_with(super::is_live_converted_character)
+            && self.dictionary.has_exact_entry(reading, surface)
+            && self.dictionary.has_surface_continuation(new, surface);
+        if speculative || weak_noun_swap || rollback || short_gap {
             self.held_preview = Some(LiveStablePrefix {
                 reading: reading.clone(),
                 surface: surface.clone(),
@@ -243,6 +262,34 @@ mod tests {
         engine.handle(InputEvent::Character('a'));
         assert_eq!(engine.snapshot().preedit, "好きな");
         assert_eq!(compose("henkan").snapshot().preedit, "変換");
+    }
+
+    #[test]
+    fn a_pending_n_needs_evidence_to_replace_an_entire_noun() {
+        let mut engine = compose("ryouri");
+        engine.handle(InputEvent::Character('n'));
+        assert_eq!(engine.snapshot().preedit, "料理n");
+        engine.handle(InputEvent::Character('n'));
+        assert_eq!(engine.snapshot().preedit, "両輪");
+        assert_eq!(compose("ryourini").snapshot().preedit, "料理に");
+        assert_eq!(compose("ryourino").snapshot().preedit, "料理の");
+        assert_eq!(compose("koushin").snapshot().preedit, "更新");
+    }
+
+    #[test]
+    fn a_short_gap_keeps_only_a_prefix_supported_by_the_new_reading() {
+        for (keys, partial, completed) in [
+            ("kagawake", "香川け", "香川県"),
+            ("kousate", "交差て", "交差点"),
+        ] {
+            let mut engine = compose(keys);
+            assert_eq!(engine.snapshot().preedit, partial);
+            engine.handle(InputEvent::Character('n'));
+            assert_eq!(engine.snapshot().preedit, completed);
+        }
+        // 雪路 is a word, but not a prefix of 雪印.
+        assert_ne!(compose("yukijiru").snapshot().preedit, "雪路る");
+        assert_eq!(compose("yukijirusi").snapshot().preedit, "雪印");
     }
 
     #[test]

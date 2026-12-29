@@ -200,6 +200,37 @@ pub(super) struct SentencePreview {
     proposal: LiveStablePrefix,
 }
 
+fn ends_in_kanji_pair(surface: &str) -> bool {
+    let mut chars = surface.chars().rev();
+    chars.next().is_some_and(super::is_kanji_character)
+        && chars.next().is_some_and(super::is_kanji_character)
+}
+
+// Do not introduce a fresh conversion on a weak boundary just because
+// both paths guessed the same word. A resolved nasal or a correction
+// of an existing compound supplies independent evidence.
+fn confirms_compound(
+    proposal: &LiveStablePrefix,
+    base: &str,
+    prior: Option<&SentencePreview>,
+) -> bool {
+    proposal.surface == base
+        && ends_in_kanji_pair(base)
+        && (proposal.reading.ends_with('ん')
+            || prior.is_some_and(|p| {
+                let old = &p.visible.surface;
+                ends_in_kanji_pair(old)
+                    && super::is_one_kana_extension(&p.visible.reading, &proposal.reading)
+                    && old.chars().count() == base.chars().count()
+                    && old
+                        .chars()
+                        .rev()
+                        .zip(base.chars().rev())
+                        .take(2)
+                        .all(|(a, b)| a != b)
+            }))
+}
+
 impl SentencePreview {
     // After a predicate and a particle have established a formal noun,
     // later context may improve the rest of the sentence without changing
@@ -240,8 +271,10 @@ impl SentencePreview {
     // A weak right edge must not rewrite a distant character on its
     // own. Confirm that change in two successive hypotheses, or wait
     // for a strong sentence boundary. Unconverted kana may always
-    // resolve, as can the active two-character suffix.
-    fn defer_rewrite(&self, next: &LiveStablePrefix, stop: f32) -> bool {
+    // resolve. Allow the active suffix to form a new word, but wait
+    // for confirmation when one kana would both rewrite the previous
+    // conversion and add a further ideograph (中世 → 中性化).
+    fn defer_rewrite(&self, next: &LiveStablePrefix, base: &str, stop: f32) -> bool {
         if stop >= -2.65
             || next.reading.len() - self.visible.reading.len() > 9 * 3
             || next.surface.starts_with(&self.proposal.surface)
@@ -249,10 +282,20 @@ impl SentencePreview {
             return false;
         }
         let old = &self.visible.surface;
+        let expanding = super::is_one_kana_extension(&self.visible.reading, &next.reading)
+            && next.surface.chars().count() > old.chars().count()
+            // A title supplies evidence for the name immediately before it.
+            && !next.surface.ends_with(['氏', '様', '君', '殿'])
+            && (ends_in_kanji_pair(&next.surface)
+                // A phonetic fallback is not a better spelling when the
+                // dictionary still supports the compound (北海 → ホッカイド).
+                || (ends_in_kanji_pair(old)
+                    && next.surface.ends_with(super::is_katakana_character)
+                    && base.starts_with(old)));
         let protected = old
             .char_indices()
             .rev()
-            .skip(2)
+            .skip(if expanding { 0 } else { 2 })
             .find(|&(_, c)| is_live_converted_character(c))
             .map_or(0, |(i, c)| i + c.len_utf8());
         !next.surface.starts_with(&old[..protected])
@@ -332,6 +375,42 @@ impl SlimeEngine {
                 .has_personalization_in_reading(reading, false)
     }
 
+    // A complete particle can disambiguate the previous word even
+    // though it is unlikely to end a sentence (中性化 + ら → 中世から).
+    fn confirms_particle_boundary(
+        &self,
+        next: &LiveStablePrefix,
+        base: &str,
+        prior: Option<&SentencePreview>,
+    ) -> bool {
+        let particle = match next.reading.chars().next_back() {
+            Some('ら') => "から",
+            Some('で') => "まで",
+            Some('り') => "より",
+            _ => return false,
+        };
+        let (Some(reading), Some(surface)) = (
+            next.reading.strip_suffix(particle),
+            next.surface.strip_suffix(particle),
+        ) else {
+            return false;
+        };
+        // The particle establishes a boundary, not a different spelling
+        // for a noun already converted at that boundary.
+        if base
+            .strip_suffix(particle)
+            .is_some_and(|s| s.ends_with(is_live_converted_character))
+            || prior.is_some_and(|p| {
+                p.visible.reading == reading
+                    && p.visible.surface.ends_with(is_live_converted_character)
+            })
+        {
+            return false;
+        }
+        surface.ends_with(is_live_converted_character)
+            && self.dictionary.has_sentence_word_tail(reading, surface)
+    }
+
     pub(super) fn refresh_sentence(&mut self) {
         let Some(model) = self.sentence_model else {
             return;
@@ -405,7 +484,7 @@ impl SlimeEngine {
                 surface: base,
             }
         } else if let Some(p) = &prior
-            && p.defer_rewrite(&proposal, stop)
+            && p.defer_rewrite(&proposal, &base, stop)
         {
             p.visible.clone()
         } else if stop >= -3.9
@@ -414,7 +493,10 @@ impl SlimeEngine {
                     .surface
                     .ends_with(['う', 'る', 'た', 'い', 'す', 'だ']))
             || proposal.surface.ends_with('、')
-            || (stop >= -8.
+            || self.confirms_particle_boundary(&proposal, &base, prior.as_ref())
+            // A word that normally takes a particle can have a low stop
+            // probability even when both decoders agree it is complete.
+            || ((stop >= -8. || confirms_compound(&proposal, &base, prior.as_ref()))
                 && proposal.surface.ends_with(is_live_converted_character)
                 && self
                     .dictionary
@@ -509,6 +591,65 @@ mod tests {
     }
 
     #[test]
+    fn one_kana_must_not_swap_a_converted_word_and_append_an_ideograph() {
+        let visible = LiveStablePrefix {
+            reading: "やはりちゅうせい".into(),
+            surface: "やはり中世".into(),
+        };
+        let mut p = SentencePreview {
+            proposal: visible.clone(),
+            visible,
+        };
+        let next = LiveStablePrefix {
+            reading: "やはりちゅうせいか".into(),
+            surface: "やはり中性化".into(),
+        };
+        assert!(p.defer_rewrite(&next, "", -4.));
+        assert!(!p.defer_rewrite(&next, "", -1.));
+        p.proposal = next;
+        let confirmed = LiveStablePrefix {
+            reading: "やはりちゅうせいかを".into(),
+            surface: "やはり中性化を".into(),
+        };
+        assert!(!p.defer_rewrite(&confirmed, "", -4.));
+    }
+
+    #[test]
+    fn a_phonetic_fallback_must_not_replace_a_supported_compound() {
+        let visible = LiveStablePrefix {
+            reading: "ちょさくけんはほっかい".into(),
+            surface: "著作権は北海".into(),
+        };
+        let p = SentencePreview {
+            proposal: visible.clone(),
+            visible,
+        };
+        let next = LiveStablePrefix {
+            reading: "ちょさくけんはほっかいど".into(),
+            surface: "著作権はホッカイド".into(),
+        };
+        assert!(p.defer_rewrite(&next, "著作権は北海ど", -6.));
+        assert!(!p.defer_rewrite(&next, "著作権はホッカイド", -6.));
+    }
+
+    #[test]
+    fn resolving_a_word_with_okurigana_is_not_a_compound_expansion() {
+        let visible = LiveStablePrefix {
+            reading: "かれのきりふ".into(),
+            surface: "彼の切封".into(),
+        };
+        let p = SentencePreview {
+            proposal: visible.clone(),
+            visible,
+        };
+        let next = LiveStablePrefix {
+            reading: "かれのきりふだ".into(),
+            surface: "彼の切り札".into(),
+        };
+        assert!(!p.defer_rewrite(&next, "", -4.));
+    }
+
+    #[test]
     fn weak_suffix_must_confirm_a_distant_rewrite() {
         let mut p = SentencePreview {
             visible: LiveStablePrefix {
@@ -524,10 +665,10 @@ mod tests {
             reading: "めにゅーはかいせんづくしでど".into(),
             surface: "メニューは回線づくしでど".into(),
         };
-        assert!(p.defer_rewrite(&next, -5.));
-        assert!(!p.defer_rewrite(&next, -1.));
+        assert!(p.defer_rewrite(&next, "", -5.));
+        assert!(!p.defer_rewrite(&next, "", -1.));
         p.proposal.surface = "メニューは回線づくしで".into();
-        assert!(!p.defer_rewrite(&next, -5.));
+        assert!(!p.defer_rewrite(&next, "", -5.));
     }
 
     #[test]
@@ -544,7 +685,7 @@ mod tests {
             reading: "にほんごのにゅうりょくほうほう".into(),
             surface: "日本語の入力方法".into(),
         };
-        assert!(!p.defer_rewrite(&next, -5.));
+        assert!(!p.defer_rewrite(&next, "", -5.));
     }
 
     #[test]

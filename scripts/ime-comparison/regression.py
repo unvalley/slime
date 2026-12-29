@@ -43,6 +43,40 @@ def trace(engine, keys):
         engine.destroy(handle)
 
 
+def check_live_context(engine):
+    # Check the transient frame as well as the final string. A correct
+    # final conversion alone can hide a distracting intermediate rewrite.
+    checks = [
+        ("ryourin", "i", "料理n", "料理に"),
+        ("ryourin", "n", "料理n", "両輪"),
+        ("kagawake", "nn", "香川け", "香川県"),
+        ("kousate", "nn", "交差て", "交差点"),
+        ("subetenotyosakukennhahokkaido", "u",
+         "すべての著作権は北海ど", "すべての著作権は北海道"),
+        ("nikoraikyoukaimoyaharityuuseika", "ra",
+         "ニコライ教会もやはり中世か", "ニコライ教会もやはり中世から"),
+    ]
+    for prefix, suffix, partial, final in checks:
+        values = trace(engine, prefix + suffix)
+        observed = values[len(prefix) - 1], values[-1]
+        if observed != (partial, final):
+            raise AssertionError((prefix, suffix, observed, partial, final))
+    endings = [
+        ("yaharityuuseikara", "やはり中世から"),
+        ("yaharityuuseimade", "やはり中世まで"),
+        ("yaharityuuseiyori", "やはり中世より"),
+        ("eigyousyokuwotyuushinn", "営業職を中心"),
+        ("sonotenndeha,syouziki", "その点では、正直"),
+        ("atokonomashinn", "あとこのマシン"),
+        ("tennposyozaichinidoraemonn", "店舗所在地にドラえもん"),
+    ]
+    for keys, expected in endings:
+        observed = trace(engine, keys)[-1]
+        if observed != expected:
+            raise AssertionError((keys, observed, expected))
+    print(len(checks) + len(endings), "live context checks passed")
+
+
 def compare_updates(previous, current, inputs, report):
     report.parent.mkdir(parents=True, exist_ok=True)
     total = changed = 0
@@ -70,6 +104,7 @@ def main():
     args = parser.parse_args()
     current = Slime.installed(args.bundle)
     check_phrases(current)
+    check_live_context(current)
     if args.baseline_bundle:
         compare_updates(Slime.installed(args.baseline_bundle), current, cases("general"), args.report)
 

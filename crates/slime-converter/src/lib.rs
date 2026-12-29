@@ -8551,6 +8551,47 @@ fn is_strong_sokuon_number(reading: &str) -> bool {
     })
 }
 
+// A digit run can swallow both a time qualifier and part of the next
+// word (ごごきゅう → 559). Only discount that reading when the lexicon
+// confirms a longer time expression. Retain the numerical alternatives.
+fn protect_period(
+    dictionary: &Dictionary,
+    suffix: &str,
+    number_bytes: usize,
+    entries: &mut [SyntheticEntry<'_>],
+) {
+    let (period, label) = if suffix.starts_with("ごご") {
+        ("ごご", "午後")
+    } else if suffix.starts_with("ごぜん") {
+        ("ごぜん", "午前")
+    } else {
+        return;
+    };
+    let mut confirmed = &suffix[period.len()..] == "に";
+    dictionary.for_each_prefix(suffix, |n, word| {
+        // Do not split a longer digit sequence or a number followed by
+        // a counter just because its first digits also form a word.
+        if n <= period.len() || number_bytes > n || !word.surface.starts_with(label) {
+            return;
+        }
+        let rest = &suffix[n..];
+        if rest.starts_with("がつ") || rest.starts_with("にち") {
+            return;
+        }
+        confirmed |= rest.is_empty()
+            || rest.starts_with([
+                'は', 'が', 'を', 'に', 'と', 'も', 'の', 'へ', 'で', '、', '。',
+            ])
+            || rest.starts_with("から")
+            || rest.starts_with("まで");
+    });
+    if confirmed {
+        for entry in entries.iter_mut().filter(|e| e.numeric) {
+            entry.cost += 5500;
+        }
+    }
+}
+
 fn synthetic_entries_by_start<'a>(
     dictionary: &Dictionary,
     reading: &'a str,
@@ -8574,6 +8615,16 @@ fn synthetic_entries_by_start<'a>(
             );
         }
         push_spoken_digit_entries(reading, start, arena, &mut by_start[start]);
+        if reading[start..].starts_with('ご')
+            && let Some(&(number_bytes, _)) = numeric_prefixes.last()
+        {
+            protect_period(
+                dictionary,
+                &reading[start..],
+                number_bytes,
+                &mut by_start[start],
+            );
+        }
         push_spoken_latin_letter_entries(reading, start, arena, &mut by_start[start]);
         push_spoken_percent_width_entry(dictionary, reading, start, arena, &mut by_start[start]);
         if ASSIMILATED_NUMERIC_PREFIXES

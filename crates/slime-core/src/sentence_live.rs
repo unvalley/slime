@@ -317,15 +317,14 @@ impl SlimeEngine {
         base: &str,
         initial: bool,
     ) -> Option<(String, f32)> {
-        // Preserve the numeric formatter's month spelling as well as
+        // Preserve the numeric formatter's month and clock spellings as well as
         // explicit terminology supplied by the compound layer.
         if (initial
             && base.ends_with(super::is_kanji_character)
             && self.dictionary.has_sentence_word_tail(reading, base))
-            || base
-                .as_bytes()
-                .windows(4)
-                .any(|w| w[0].is_ascii_digit() && &w[1..] == "月".as_bytes())
+            || base.as_bytes().windows(4).any(|w| {
+                w[0].is_ascii_digit() && (&w[1..] == "月".as_bytes() || &w[1..] == "時".as_bytes())
+            })
         {
             return None;
         }

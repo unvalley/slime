@@ -825,7 +825,7 @@ pub(crate) fn short_nasal(reading: &str) -> bool {
     reading.strip_suffix('ん').is_some_and(single_mora)
 }
 
-fn joins_previous_kana(c: char) -> bool {
+pub(super) fn joins_previous_kana(c: char) -> bool {
     matches!(
         c,
         'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゎ'
@@ -2187,6 +2187,13 @@ fn numeric_segment_is_supported(
 ) -> bool {
     let segment = &conversion.segments[index];
     if !contains_decimal_digit(&segment.surface) {
+        return true;
+    }
+    // The generated time entry already contains the period, hour and
+    // counter. A following particle need not be another numeric unit.
+    if (segment.surface.starts_with("午前") || segment.surface.starts_with("午後"))
+        && (segment.surface.ends_with('時') || segment.surface.ends_with("時半"))
+    {
         return true;
     }
     // The number and its counter are already one dictionary entry.

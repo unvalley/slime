@@ -22,6 +22,8 @@ mod continuations;
 mod ordinals;
 #[path = "build/prediction.rs"]
 mod prediction;
+#[path = "build/time.rs"]
+mod time;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -46,6 +48,8 @@ fn main() {
     }
     println!("cargo::rerun-if-changed=build/ordinals.rs");
     ordinals::add(&mut by_reading);
+    println!("cargo::rerun-if-changed=build/time.rs");
+    time::add(&mut by_reading);
     println!("cargo::rerun-if-changed=src/completion.rs");
     println!("cargo::rerun-if-changed=build/prediction.rs");
     println!("cargo::rerun-if-changed=build/continuations.rs");

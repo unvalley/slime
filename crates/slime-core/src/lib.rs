@@ -12153,6 +12153,46 @@ mod tests {
     }
 
     #[test]
+    fn time_qualifiers_disambiguate_leave_and_clock_readings() {
+        for (keys, expected) in [
+            ("gogokyuuka", "午後休暇"),
+            ("ごぜんきゅうか", "午前休暇"),
+            ("ごごきゅうけい", "午後休憩"),
+            ("ごぜんきゅうしん", "午前休診"),
+            ("ごごさんじから", "午後3時から"),
+            ("ごぜんくじはん", "午前9時半"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            assert_eq!(engine.snapshot().preedit, expected, "{keys}");
+            assert!(engine.snapshot().candidates.is_empty(), "{keys}");
+        }
+        for (keys, expected) in [("gogokyu", "午後休暇"), ("gozenkyuu", "午前休暇")] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            assert_eq!(
+                engine.snapshot().candidates.first().map(String::as_str),
+                Some(expected)
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(expected.into()))
+            );
+        }
+    }
+
+    #[test]
     fn loose_completions_respect_complete_short_words() {
         for (keys, shown) in [
             ("kaigi", "会議"),

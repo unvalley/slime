@@ -703,6 +703,20 @@ enum AdapterTests {
             "number keys should select from the visible candidate page"
         )
 
+        var layout = CandidatePanelLayout(pageSize: 2)
+        let item = CandidatePanelItem(value: "候補", annotation: nil)
+        let other = CandidatePanelItem(value: "次", annotation: nil)
+        try expect(layout.update([item]) { _ in 112 }, "first row requires a frame")
+        try expect(!layout.update([item]) { _ in fatalError("remeasured selection") },
+                   "selection only should reuse layout")
+        try expect(!layout.update([other]) { _ in 112 } && layout.candidates == [other],
+                   "same-size replacements must refresh the content only")
+        try expect(layout.update([item, other]) { _ in 112 }, "new visible row")
+        try expect(!layout.update([item, other, item]) { _ in 112 }, "page size caps height")
+        let annotated = CandidatePanelItem(value: "候補", annotation: "訂正")
+        try expect(layout.update([item, other, annotated]) { _ in 180 }, "annotation widens panel")
+        try expect(layout.update([item]) { _ in 112 }, "shrinking list resizes panel")
+
         let visibleFrame = NSRect(x: 0, y: 0, width: 800, height: 600)
         let panelAboveInput = candidatePanelFrame(
             anchor: NSRect(x: 300, y: 12, width: 0, height: 20),

@@ -68,27 +68,28 @@ final class CandidatePanel {
         panel.contentView = candidateView
     }
 
-    func show(candidates: [CandidatePanelItem], selected: Int, anchor: NSRect) {
-        candidateView.update(candidates: candidates, selected: selected)
+    /// Shows or updates the panel. `anchor` queries the text client, so it
+    /// runs only when the frame must change: on first show, or when the
+    /// visible row count or width differs from the shown frame.
+    func show(candidates: [CandidatePanelItem], selected: Int, anchor: () -> NSRect) {
+        let resized = candidateView.update(candidates: candidates, selected: selected)
+        guard !panel.isVisible || resized else { return }
 
-        if panel.isVisible {
-            panel.contentView?.needsDisplay = true
-            return
-        }
-
-        let visibleCount = min(candidates.count, Self.pageSize)
+        let anchor = anchor()
         let anchorPoint = NSPoint(x: anchor.midX, y: anchor.midY)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorPoint) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 112, height: 252)
         let frame = candidatePanelFrame(
             anchor: anchor,
-            preferredWidth: candidateView.preferredWidth,
-            visibleCount: visibleCount,
+            preferredWidth: candidateView.layout.preferredWidth,
+            visibleCount: candidateView.layout.visibleCount,
             visibleFrame: visibleFrame
         )
 
         panel.setFrame(frame, display: true)
-        panel.orderFrontRegardless()
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
     }
 
     func hide() {
@@ -96,18 +97,44 @@ final class CandidatePanel {
     }
 }
 
+struct CandidatePanelLayout {
+    let pageSize: Int
+    private(set) var candidates: [CandidatePanelItem] = []
+    private(set) var preferredWidth: CGFloat = 112
+    var visibleCount: Int { min(candidates.count, pageSize) }
+
+    init(pageSize: Int) {
+        self.pageSize = pageSize
+    }
+
+    /// Returns whether the panel needs a new frame. Measure the whole list
+    /// once so paging through the same candidates keeps the width stable.
+    mutating func update(
+        _ items: [CandidatePanelItem],
+        measure: ([CandidatePanelItem]) -> CGFloat
+    ) -> Bool {
+        guard candidates != items else { return false }
+        let width = measure(items)
+        let resized = visibleCount != min(items.count, pageSize) || width != preferredWidth
+        candidates = items
+        preferredWidth = width
+        return resized
+    }
+}
+
 private final class CandidateListView: NSView {
     var onCandidateClicked: ((Int) -> Void)?
 
     private let rowHeight: CGFloat
-    private let pageSize: Int
-    private var candidates: [CandidatePanelItem] = []
+    private(set) var layout: CandidatePanelLayout
+    private var candidates: [CandidatePanelItem] { layout.candidates }
+    private var pageSize: Int { layout.pageSize }
     private var selected = 0
     private var pageStart = 0
 
     init(rowHeight: CGFloat, pageSize: Int) {
         self.rowHeight = rowHeight
-        self.pageSize = pageSize
+        layout = CandidatePanelLayout(pageSize: pageSize)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 8
@@ -121,13 +148,13 @@ private final class CandidateListView: NSView {
 
     override var isFlipped: Bool { true }
 
-    var preferredWidth: CGFloat {
+    private static func measuredWidth(of candidates: [CandidatePanelItem]) -> CGFloat {
         let valueAttributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 15)]
         let annotationAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10),
         ]
         let textWidth = candidates
-            .map { candidate in
+            .lazy.map { candidate in
                 let valueWidth = (candidate.value as NSString)
                     .size(withAttributes: valueAttributes).width
                 let annotationWidth = candidate.annotation.map {
@@ -139,11 +166,12 @@ private final class CandidateListView: NSView {
         return max(112, ceil(textWidth) + 54)
     }
 
-    func update(candidates: [CandidatePanelItem], selected: Int) {
-        self.candidates = candidates
+    func update(candidates: [CandidatePanelItem], selected: Int) -> Bool {
+        let resized = layout.update(candidates, measure: Self.measuredWidth)
         self.selected = candidates.indices.contains(selected) ? selected : 0
         pageStart = (self.selected / pageSize) * pageSize
         needsDisplay = true
+        return resized
     }
 
     override func draw(_ dirtyRect: NSRect) {

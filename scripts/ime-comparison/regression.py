@@ -155,6 +155,32 @@ def check_phonetic_tails(engine):
     print(2 * len(checks) + 4 + len(controls), "phonetic tail checks passed")
 
 
+def check_word_pairs(engine):
+    pairs = [
+        ("せいどをあげる", "精度を上げる"), ("せいどをたかめる", "精度を高める"),
+        ("せいどがひくい", "精度が低い"), ("せいどがたかい", "精度が高い"),
+        ("せいどのこうじょう", "精度の向上"), ("せいどのかいぜん", "精度の改善"),
+        ("せいどのかいぜんを", "精度の改善を"), ("せいどをあげるため", "精度を上げるため"),
+        ("かんじのよみかたを", "漢字の読み方を"),
+        ("せいどのかいせい", "制度の改正"), ("せいどのかいかく", "制度の改革"),
+        ("かんじにへんかん", "漢字に変換"), ("かんじへんかん", "漢字変換"),
+        ("かんじでにゅうりょく", "漢字で入力"), ("かんじのよみかた", "漢字の読み方"),
+        ("かんじのせきにん", "幹事の責任"), ("いいかんじにへんかん", "いい感じに変換"),
+        ("こうじょうではたらく", "工場で働く"), ("ひんしつのこうじょう", "品質の向上"),
+    ]
+    for reading, expected in pairs:
+        for keys in (reading, romaji(reading)):
+            observed = engine.replay(keys)
+            if observed != (expected, expected):
+                raise AssertionError((keys, expected, observed))
+    for reading in ("せいどのこうじょう", "かんじにへんかん", "こーどのへんかん",
+                    "さらにてっていてきにかいぜん"):
+        menu = engine.replay(romaji(reading), candidates=True)
+        if menu:
+            raise AssertionError((reading, menu))
+    print(2 * len(pairs), "word pair checks passed")
+
+
 def check_time_expressions(engine):
     hours = "れい いち に さん よ ご ろく しち はち く じゅう じゅういち じゅうに".split()
     expressions = [
@@ -229,6 +255,7 @@ def main():
     check_live_context(current)
     check_homophones(current)
     check_phonetic_tails(current)
+    check_word_pairs(current)
     check_completion_boundaries(current)
     check_time_expressions(current)
     if args.baseline_bundle:

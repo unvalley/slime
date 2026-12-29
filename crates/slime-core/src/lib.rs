@@ -20,6 +20,7 @@ mod domain_dictionaries;
 mod english_reverse;
 mod grammar;
 mod hokan;
+mod homophones;
 mod live_conversion;
 mod sentence_live;
 mod session_history;
@@ -4519,7 +4520,7 @@ impl SlimeEngine {
             self.user_data.exact_dictionary_surfaces(reading),
         );
         extend_unique(&mut candidates, contextual_history);
-        let preference = hokan::resolve(
+        let preference = homophones::resolve(
             dictionary,
             reading,
             previous_surface.unwrap_or_default(),
@@ -5832,7 +5833,7 @@ impl SlimeEngine {
         }
 
         if can_evaluate {
-            if let Some(surface) = self.hokan_preview(&resolved) {
+            if let Some(surface) = self.homophone_preview(&resolved) {
                 self.set_live_checkpoint(&resolved, surface, LiveCheckpointKind::Contextual);
                 return;
             }
@@ -7557,8 +7558,7 @@ impl SlimeEngine {
         // unrelated homophones (休暇を申請 → 休暇を新生児). Require a
         // dictionary match across the same particle and four full morae.
         // Shorter fragments may still grow into words (ひょうじ → 標準).
-        if menu.iter().any(|s| s.starts_with(shown))
-            && let Some((i, particle)) = shown.rmatch_indices(is_likely_particle_character).next()
+        if let Some((i, particle)) = shown.rmatch_indices(is_likely_particle_character).next()
             && let Some((_, suffix)) = reading.rsplit_once(particle)
             && suffix
                 .chars()
@@ -7573,7 +7573,11 @@ impl SlimeEngine {
                 .nth(1)
                 .is_some()
                 && menu.iter().all(|s| s.starts_with(lead))
-                && self.dictionary.common_noun_tail(suffix, noun)
+                && (self.dictionary.common_noun_tail(suffix, noun)
+                    || (self.dictionary.has_exact_entry(suffix, noun)
+                        && menu
+                            .iter()
+                            .all(|s| self.dictionary.has_exact_entry(suffix, &s[lead.len()..]))))
             {
                 return true;
             }
@@ -7625,6 +7629,12 @@ impl SlimeEngine {
         };
         if automatic {
             hokan::filter_suggestions(reading, &shown, suggestions);
+            if self.live_preview.as_ref().is_some_and(|p| {
+                p.checkpoint_kind == LiveCheckpointKind::Contextual
+                    && p.surface.ends_with(is_kanji_character)
+            }) {
+                suggestions.retain(|s| s.starts_with(&shown));
+            }
         }
         if automatic && reading.len() >= 3 * 'あ'.len_utf8() {
             if self.word_completions.prefix_bytes == self.reading.len()

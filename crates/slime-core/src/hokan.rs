@@ -1,6 +1,6 @@
 //! Resolve ほかん using the adjacent words, whether they are still being
 //! composed (kana) or already committed on either side of the cursor.
-use super::{Dictionary, SlimeEngine};
+use super::{Dictionary, homophones::Choice};
 
 const READING: &str = "ほかん";
 const COMPLETION: &str = "補完";
@@ -57,7 +57,7 @@ const RIGHT: &[(&str, &[&str])] = &[
     ]),
 ];
 
-fn left_cue(left: &str) -> Option<&'static str> {
+pub(super) fn left_cue(left: &str) -> Option<&'static str> {
     let previous = left
         .strip_suffix(['の', 'と', 'や', 'を', 'で', 'に', '・'])
         .unwrap_or(left);
@@ -78,11 +78,6 @@ fn right_cue(right: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, cues)| cues.iter().any(|cue| next.starts_with(cue)))
         .map(|&(word, _)| word)
-}
-
-pub(super) struct Choice {
-    pub surface: String,
-    pub contextual: bool,
 }
 
 pub(super) fn resolve(
@@ -188,54 +183,6 @@ fn aligned_surface(
         best.surface.push_str(after);
     }
     Some(best.surface)
-}
-
-impl SlimeEngine {
-    pub(super) fn hokan_preview(&self, reading: &str) -> Option<String> {
-        // Hold 入力のほか as kana until the nasal arrives. A hard
-        // checkpoint on 他 would otherwise leave an unconvertible ん.
-        if let Some(prefix) = reading.strip_suffix("ほか")
-            && left_cue(prefix).is_some()
-            && let Some(last) = &self.live_preview
-            && last.reading.strip_suffix('ほ') == Some(prefix)
-            && last.surface.ends_with('ほ')
-            && self
-                .user_data
-                .exact_dictionary_surfaces(reading)
-                .next()
-                .is_none()
-        {
-            return Some(format!("{}か", last.surface));
-        }
-        let (left, right) = self.conversion_contexts(None);
-        let choice = resolve(&self.dictionary, reading, left.unwrap_or_default(), right)?;
-        if self
-            .user_data
-            .exact_dictionary_surfaces(reading)
-            .next()
-            .is_some()
-        {
-            return None;
-        }
-        if self.history_is_available() {
-            if !self
-                .contextual_history_surfaces_for_reading(reading, None)
-                .is_empty()
-            {
-                return None;
-            }
-            if !choice.contextual
-                && (self.recent_live_selection_surface(reading).is_some()
-                    || self
-                        .user_data
-                        .repeated_live_phrase_surface(reading)
-                        .is_some())
-            {
-                return None;
-            }
-        }
-        Some(choice.surface)
-    }
 }
 
 pub(super) fn filter_suggestions(reading: &str, shown: &str, suggestions: &mut Vec<String>) {

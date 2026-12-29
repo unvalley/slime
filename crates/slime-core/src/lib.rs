@@ -19,6 +19,7 @@ mod dictionary_packs;
 mod domain_dictionaries;
 mod english_reverse;
 mod grammar;
+mod hokan;
 mod live_conversion;
 mod sentence_live;
 mod session_history;
@@ -2089,6 +2090,9 @@ impl LivePreview {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LiveCheckpointKind {
     None,
+    /// The surrounding words resolve a homophone. Do not let the
+    /// sentence-only model replace it with a context-free prediction.
+    Contextual,
     /// A stable suffix retains its display through ambiguity. Worker ranking
     /// still treats that suffix as unresolved, allowing full prefix repair.
     SuffixContinuity,
@@ -2641,8 +2645,7 @@ impl SlimeEngine {
     }
 
     /// Replaces transient document context on both sides of the platform
-    /// caret. Only the left side participates in lattice ranking; an optional
-    /// external model may use both sides. Neither side is persisted.
+    /// caret. Conversion can use both sides. Neither side is persisted.
     pub fn set_external_context(&mut self, left_surface: &str, right_surface: &str) {
         self.live_generation = next_live_generation();
         if self.preferences.private_mode {
@@ -3556,7 +3559,11 @@ impl SlimeEngine {
     }
 
     fn rescore_requires_base(&self, state: &CandidateRescoreState, selected: usize) -> bool {
-        self.rescore_changes_exact_region_segment(state, selected)
+        hokan::loses_compound(
+            &state.request.reading,
+            &state.candidates[0].surface,
+            &state.candidates[selected].surface,
+        ) || self.rescore_changes_exact_region_segment(state, selected)
             || self.rescore_changes_uncontextualized_personal_name(state, selected)
             || self.rescore_fragments_exact_katakana_segment(state, selected)
             || self.rescore_fragments_exact_mixed_script_segment(state, selected)
@@ -4489,17 +4496,14 @@ impl SlimeEngine {
         )
     }
 
-    fn conversion_candidate_set_for_reading_with_limit_and_context_policy_from(
+    fn preferred_candidates(
         &self,
         dictionary: &Dictionary,
         reading: &str,
-        dictionary_limit: Option<usize>,
         explicit_previous_surface: Option<&str>,
-        bypass_long_input_confidence: bool,
-        rescore_candidate_limit: Option<usize>,
-    ) -> ConversionCandidateSet {
+        (previous_surface, right_context): (Option<&str>, &str),
+    ) -> (Vec<String>, Vec<&str>) {
         let mut candidates = Vec::new();
-        let (previous_surface, right_context) = self.conversion_contexts(explicit_previous_surface);
         let (contextual_history, established_history, transient_history) =
             if self.history_is_available() {
                 let contextual = self
@@ -4515,7 +4519,41 @@ impl SlimeEngine {
             self.user_data.exact_dictionary_surfaces(reading),
         );
         extend_unique(&mut candidates, contextual_history);
+        let preference = hokan::resolve(
+            dictionary,
+            reading,
+            previous_surface.unwrap_or_default(),
+            right_context,
+        );
+        // A matching document cue is more specific than unconditioned usage.
+        // Keep explicit entries and selections learned in this context first.
+        let fallback = match preference {
+            Some(choice) if choice.contextual => {
+                push_unique(&mut candidates, choice.surface);
+                None
+            }
+            other => other,
+        };
         extend_unique(&mut candidates, established_history);
+        if let Some(choice) = fallback {
+            push_unique(&mut candidates, choice.surface);
+        }
+        (candidates, transient_history)
+    }
+
+    fn conversion_candidate_set_for_reading_with_limit_and_context_policy_from(
+        &self,
+        dictionary: &Dictionary,
+        reading: &str,
+        dictionary_limit: Option<usize>,
+        explicit_previous_surface: Option<&str>,
+        bypass_long_input_confidence: bool,
+        rescore_candidate_limit: Option<usize>,
+    ) -> ConversionCandidateSet {
+        let contexts = self.conversion_contexts(explicit_previous_surface);
+        let (mut candidates, transient_history) =
+            self.preferred_candidates(dictionary, reading, explicit_previous_surface, contexts);
+        let (previous_surface, right_context) = contexts;
         // Explicit dictionary entries and repeated learning are durable user
         // authority. A one-off history surface stays selectable, but when it
         // is also a normal dictionary candidate the context model may still
@@ -5729,6 +5767,23 @@ impl SlimeEngine {
                 || (new.surface.ends_with('ン') && shown.ends_with(is_kanji_character)))
     }
 
+    fn live_resolved_reading(&self, pending: &str) -> String {
+        // When n becomes ny, undo the speculative ん. Only the actual kana
+        // participate in conversion, and preedit appends the pending letters.
+        if pending == "ny"
+            || (!pending.is_empty()
+                && self.reading.ends_with('ん')
+                && self
+                    .live_preview
+                    .as_ref()
+                    .is_some_and(|p| self.reading.strip_prefix(&p.reading) == Some("ん")))
+        {
+            self.reading.clone()
+        } else {
+            self.resolved_reading()
+        }
+    }
+
     fn refresh_live_preview(&mut self) {
         if !self.preferences.live_conversion {
             self.live_preview = None;
@@ -5741,20 +5796,7 @@ impl SlimeEngine {
         }
 
         let held = self.held_preview.take();
-        // When n becomes ny, undo the speculative ん. Only the actual kana
-        // participate in conversion, and preedit appends the pending letters.
-        let resolved = if pending == "ny"
-            || (!pending.is_empty()
-                && self.reading.ends_with('ん')
-                && self
-                    .live_preview
-                    .as_ref()
-                    .is_some_and(|p| self.reading.strip_prefix(&p.reading) == Some("ん")))
-        {
-            self.reading.clone()
-        } else {
-            self.resolved_reading()
-        };
+        let resolved = self.live_resolved_reading(pending);
         // Do not spend a lattice search on a provisional ん or turn
         // kan into 感 for a single frame. Keep the composer editable.
         if ((pending == "n" && live_conversion::short_nasal(&resolved))
@@ -5790,6 +5832,10 @@ impl SlimeEngine {
         }
 
         if can_evaluate {
+            if let Some(surface) = self.hokan_preview(&resolved) {
+                self.set_live_checkpoint(&resolved, surface, LiveCheckpointKind::Contextual);
+                return;
+            }
             let updated = if let Some(previous) = previous.as_ref()
                 && let Some(prefix) = previous.stable_prefix.as_ref()
                 && let Some(target_reading) = resolved.strip_prefix(&prefix.reading)
@@ -6220,6 +6266,15 @@ impl SlimeEngine {
     }
 
     fn set_live_soft_checkpoint_preview(&mut self, resolved: &str, surface: String) {
+        self.set_live_checkpoint(resolved, surface, LiveCheckpointKind::None);
+    }
+
+    fn set_live_checkpoint(
+        &mut self,
+        resolved: &str,
+        surface: String,
+        checkpoint_kind: LiveCheckpointKind,
+    ) {
         let checkpoint = LiveStablePrefix {
             reading: resolved.to_owned(),
             surface: surface.clone(),
@@ -6234,7 +6289,7 @@ impl SlimeEngine {
             pending_prefix: None,
             word_checkpoint: None,
             fallback_prefix: Some(checkpoint),
-            checkpoint_kind: LiveCheckpointKind::None,
+            checkpoint_kind,
         });
     }
 
@@ -7568,6 +7623,9 @@ impl SlimeEngine {
         } else {
             &self.resolved_reading()
         };
+        if automatic {
+            hokan::filter_suggestions(reading, &shown, suggestions);
+        }
         if automatic && reading.len() >= 3 * 'あ'.len_utf8() {
             if self.word_completions.prefix_bytes == self.reading.len()
                 && self.dictionary.standalone_word_preferred(
@@ -11806,6 +11864,98 @@ mod tests {
                 engine
                     .handle(InputEvent::Enter)
                     .contains(&SlimeAction::Commit(expected.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn hokan_uses_both_sides_of_the_caret_without_removing_alternatives() {
+        for (left, right, expected) in [
+            ("", "", "補完"),
+            ("コードの", "", "補完"),
+            ("IMEの変換や", "", "補完"),
+            ("書類を", "", "保管"),
+            ("この荷物は倉庫に", "", "保管"),
+            ("線形", "", "補間"),
+            ("フレーム", "の精度", "補間"),
+            ("", "の精度を改善", "補完"),
+            ("", "場所を確認", "保管"),
+            ("", "してください", "保管"),
+        ] {
+            for keys in ["hokan", "hokann", "ほかん"] {
+                let mut engine = live_test_engine();
+                engine.set_external_context(left, right);
+                type_text(&mut engine, keys);
+                assert_eq!(
+                    engine.snapshot().preedit,
+                    expected,
+                    "LIVE {left}{keys}{right}"
+                );
+                engine.handle(InputEvent::Space);
+                let result = engine.snapshot();
+                assert_eq!(result.preedit, expected, "Space {left}{keys}{right}");
+                for word in ["補完", "保管", "補間"] {
+                    assert!(result.candidates.iter().any(|s| s == word), "{result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hokan_distinguishes_global_history_from_specific_user_choices() {
+        let mut engine = live_test_engine();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        });
+        for _ in 0..5 {
+            engine.user_data.record("ほかん", "保管");
+        }
+        assert_eq!(engine.conversion_candidates("ほかん")[0], "保管");
+        engine.set_external_context("入力の", "");
+        type_text(&mut engine, "hokann");
+        assert_eq!(engine.snapshot().preedit, "補完");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "補完");
+
+        let mut engine = live_test_engine();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        });
+        for _ in 0..5 {
+            engine
+                .user_data
+                .record_context("ふぁいるの", "ファイルの", "ほかん", "補完");
+        }
+        engine.set_external_context("ファイルの", "");
+        type_text(&mut engine, "ほかん");
+        assert_eq!(engine.snapshot().preedit, "補完");
+        engine.handle(InputEvent::Space);
+        assert_eq!(engine.snapshot().preedit, "補完");
+    }
+
+    #[test]
+    fn hokan_predictions_preserve_the_visible_sense() {
+        for (left, expected) in [
+            ("変換と", Some("補完の精度")),
+            ("資料の", None),
+            ("線形", None),
+        ] {
+            let mut engine = live_test_engine();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            engine.set_external_context(left, "");
+            type_text(&mut engine, "hokannnose");
+            assert_eq!(
+                engine.snapshot().candidates.first().map(String::as_str),
+                expected,
+                "{left}"
             );
         }
     }

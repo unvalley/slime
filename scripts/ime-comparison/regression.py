@@ -77,6 +77,42 @@ def check_live_context(engine):
     print(len(checks) + len(endings), "live context checks passed")
 
 
+def check_homophones(engine):
+    phrases = [
+        ("ほかん", "補完"), ("にゅうりょくのほかん", "入力の補完"),
+        ("こーどのほかん", "コードの補完"), ("たんごのほかん", "単語の補完"),
+        ("へんかんとほかん", "変換と補完"), ("へんかんやほかん", "変換や補完"),
+        ("ほかんのせいどをかいぜん", "補完の精度を改善"),
+        ("ほかんのきのう", "補完の機能"), ("ほかんのこうほ", "補完の候補"),
+        ("ほかんのてきちゅうりつ", "補完の的中率"),
+        ("ほかんとにゅうりょくしたい", "補完と入力したい"),
+        ("せんけいほかん", "線形補間"), ("ふれーむほかん", "フレーム補間"),
+        ("しょるいをほかん", "書類を保管"), ("しりょうのほかん", "資料の保管"),
+        ("くるまのほかんばしょ", "車の保管場所"), ("ほかんきかん", "保管期間"),
+        ("ほかんこ", "保管庫"), ("ほかんする", "保管する"),
+    ]
+    for reading, expected in phrases:
+        for keys in (reading, romaji(reading)):
+            observed = engine.replay(keys)
+            if observed != (expected, expected):
+                raise AssertionError((keys, expected, observed))
+            if "補完" in expected:
+                values = trace(engine, keys)
+                menu = engine.replay(keys, candidates=True)
+                if any("保管" in s or "他ん" in s for s in values + menu):
+                    raise AssertionError((keys, values, menu))
+    for reading in ("ほかんのこうほ", "ほかんのせいど", "ほかんのきのう"):
+        menu = engine.replay(romaji(reading), candidates=True)
+        if menu:
+            raise AssertionError((reading, menu))
+    # In 他の and 他に the provisional n belongs to the next syllable.
+    for keys in ("shirasewohokano", "shirasewohokani"):
+        values = trace(engine, keys)
+        if not values[-1].startswith("知らせを") or "保管" in values[-1] or "補完" in values[-1]:
+            raise AssertionError((keys, values))
+    print(2 * len(phrases), "contextual homophone conversions passed")
+
+
 def check_time_expressions(engine):
     hours = "れい いち に さん よ ご ろく しち はち く じゅう じゅういち じゅうに".split()
     expressions = [
@@ -149,6 +185,7 @@ def main():
     current = Slime.installed(args.bundle)
     check_phrases(current)
     check_live_context(current)
+    check_homophones(current)
     check_completion_boundaries(current)
     check_time_expressions(current)
     if args.baseline_bundle:

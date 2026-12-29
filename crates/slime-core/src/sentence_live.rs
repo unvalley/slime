@@ -360,6 +360,10 @@ impl SlimeEngine {
             && !self.live_preview_suppressed
             && self.settled.is_none()
             && self.transformed_surface.is_none()
+            && !self
+                .live_preview
+                .as_ref()
+                .is_some_and(|p| p.checkpoint_kind == super::LiveCheckpointKind::Contextual)
             && !self.edit.blocks_ranking()
             && (MIN_READING_BYTES..=85 * 3).contains(&self.reading.len())
     }

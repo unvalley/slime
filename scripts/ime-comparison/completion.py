@@ -13,7 +13,7 @@ PUD = ROOT / "target/evaluation/ud-japanese-pud/r2.18/ja_pud-ud-test.conllu"
 PUD_SHA = "7ac51383189bdf5513102f9f8ac7ee1b967d5449f8c2dc1a9108fa21a8f1a688"
 
 
-def corpus(source, checksum, context=False, *, finished=False):
+def corpus(source, checksum, context=False, *, finished=False, all_scripts=False):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Unexpected UD release")
@@ -33,7 +33,14 @@ def corpus(source, checksum, context=False, *, finished=False):
             preceding.clear()
             continue
         if finished:
-            if pos == "NOUN" and re.fullmatch("[ァ-ヶー]{3,}", surface):
+            if not all_scripts:
+                if pos == "NOUN" and re.fullmatch("[ァ-ヶー]{3,}", surface):
+                    pairs.add((reading, surface))
+            elif len(reading) >= 2 and (
+                pos in {"NOUN", "PROPN", "ADV"}
+                or (pos in {"VERB", "ADJ"} and surface == token[2])
+            ):
+                # Inflected word stems can still need an ending.
                 pairs.add((reading, surface))
             continue
         if pos in {"NOUN", "PROPN"}:
@@ -57,8 +64,8 @@ def nouns():
 
 
 def cases(suite):
-    if suite == "finished":
-        return sorted(corpus(GSD, GSD_SHA, finished=True))
+    if suite in ("finished", "finished-all"):
+        return sorted(corpus(GSD, GSD_SHA, finished=True, all_scripts=suite == "finished-all"))
     context = suite.startswith("context")
     train = corpus(GSD, GSD_SHA, context)
     if suite in ("nouns", "context"):
@@ -71,21 +78,32 @@ def cases(suite):
     return sorted(held - train)
 
 
+def script(word):
+    for name, pattern in (("katakana", "[ァ-ヶー]+"), ("hiragana", "[ぁ-んー]+"),
+                          ("kanji", "[一-龥々]+")):
+        if re.fullmatch(pattern, word):
+            return name
+    return "mixed"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_engine_options(parser)
     add_engine_options(parser, baseline=True, required=True)
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
     parser.add_argument("--suite", default="nouns", choices=(
-        "nouns", "validation", "context", "context-validation", "pud", "context-pud", "finished",
+        "nouns", "validation", "context", "context-validation", "pud", "context-pud",
+        "finished", "finished-all",
     ))
     parser.add_argument("--omit", type=int, default=2, choices=range(1, 6))
     parser.add_argument("--romaji", action="store_true")
     args = parser.parse_args()
     pairs = cases(args.suite)
 
+    finished = args.suite in ("finished", "finished-all")
+
     def prompt(reading):
-        return reading if args.suite == "finished" else reading[:-args.omit]
+        return reading if finished else reading[:-args.omit]
 
     prefixes = sorted({prompt(reading) for reading, _ in pairs})
     if not pairs:
@@ -103,11 +121,18 @@ def main():
             prefix = prompt(reading)
             writer.writerow([reading, expected, *("|".join(r[prefix]) for r in results.values())])
     print(args.suite, len(pairs), "distinct prefixes", len(prefixes))
-    if args.suite == "finished":
+    if finished:
         # A new popup and a removed popup on different words do not cancel.
         previous, current = ({r for r in prefixes if output[r]} for output in results.values())
         print("menus after full words", len(previous), len(current),
               "removed", len(previous - current), "added", len(current - previous))
+        if args.suite == "finished-all":
+            groups = {}
+            for reading, word in pairs:
+                groups.setdefault(script(word), set()).add(reading)
+            for name, readings in sorted(groups.items()):
+                print(name, len(readings), "readings, menus",
+                      len(previous & readings), len(current & readings))
         if current - previous:
             raise SystemExit(f"New menus after complete words. See {args.output}")
         return

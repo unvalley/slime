@@ -1,0 +1,185 @@
+//! Keep automatic suggestions quiet at a word boundary. Use the same
+//! lexical cost scale for the word and its extensions. Supplemental
+//! dictionaries have custom priorities, not comparable frequencies.
+use super::{
+    Dictionary, DictionaryEntry, compact::CompactEntry, is_full_katakana_surface,
+    is_hiragana_character, is_ideographic_character,
+};
+
+struct Base {
+    word: &'static str,
+    cost: i32,
+    loan: bool,
+    name: bool,
+}
+
+impl Base {
+    fn accepts(e: CompactEntry, reading: &str, shown: &str, menu: &[String]) -> bool {
+        if e.word_cost > 6500 || (e.surface.chars().nth(1).is_none() && e.word_cost > 4800) {
+            return false;
+        }
+        // In kana preedit there is no chosen spelling. A homophone or
+        // a place name is insufficient evidence for closing the menu.
+        if e.surface != shown {
+            if shown != reading || matches!(e.left_id, 1920..=1929) {
+                return false;
+            }
+            if !(menu.iter().all(|s| s.starts_with(e.surface))
+                || (e.word_cost <= 5200 && menu.first().is_some_and(|s| s.starts_with(e.surface))))
+            {
+                return false;
+            }
+        }
+        let noun = matches!(
+            e.left_id,
+            1841 | 1851 | 1909 | 1920 | 1924..=1929 | 1931 | 2040
+        );
+        // A cheap conjugation fragment such as めっせ must not block
+        // メッセージ. Require an established kana word or visible okurigana.
+        noun || (e.surface == shown
+            && e.left_id < 2500
+            && ((e.word_cost <= 3500 && !(577..=856).contains(&e.left_id))
+                || (e.surface != reading
+                    && e.surface.ends_with(is_hiragana_character)
+                    && e.word_cost <= 6000)))
+    }
+
+    fn favors_extension(
+        &self,
+        dictionary: &Dictionary,
+        e: &DictionaryEntry,
+        rest: &str,
+        single: bool,
+    ) -> bool {
+        // A small kana changes the preceding mora (き → きょ).
+        if rest.starts_with(['ゃ', 'ゅ', 'ょ', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ']) {
+            return true;
+        }
+        let gap = e.word_cost - self.cost;
+        let tail = e.surface.strip_prefix(self.word);
+        if !self.loan {
+            // Keep a single lexical suffix (e.g. 会議室), close competitors
+            // and ambiguous readings. Avoid attaching a weak second noun.
+            if tail.is_some() && gap > 0 && (self.name || matches!(e.left_id, 1924..=1928)) {
+                return false;
+            }
+            return (self.cost > 3500
+                && ((e.right_id == 1949 && single)
+                    || gap <= 0
+                    || (gap < 1000 && tail.is_some_and(|s| s.chars().count() == 1))))
+                || (self.cost > 4500 && tail.is_none() && gap < 2000);
+        }
+        if let Some(tail) = tail {
+            if tail.contains(is_ideographic_character)
+                || (tail.chars().nth(2).is_some() && dictionary.has_exact_entry(rest, tail))
+            {
+                return false;
+            }
+            // Small vowels often sit inside a longer transliteration
+            // (メロディアス). A final ン may still be part of a stem.
+            if !self.word.ends_with(['ィ', 'ェ', 'ァ', 'ォ', 'ゥ']) {
+                if tail.chars().nth(1).is_none()
+                    && (gap >= 0
+                        || single
+                        || (matches!(tail, "ー" | "ズ" | "ス")
+                            && self.word.chars().nth(4).is_some()))
+                {
+                    return false;
+                }
+                if gap >= 0 && self.cost <= 5000 && !self.word.ends_with('ン') && !self.name {
+                    return false;
+                }
+            }
+        }
+        self.name || gap < 1000 || matches!(e.right_id, 1921..=1928)
+    }
+}
+
+impl Dictionary {
+    /// Compare the displayed word with candidates that actually reached
+    /// the menu. An exact entry for an unshown homophone is not enough.
+    #[must_use]
+    pub fn standalone_word_preferred(
+        &self,
+        reading: &str,
+        shown: &str,
+        entries: &[DictionaryEntry],
+        menu: &[String],
+    ) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        if reading.ends_with('っ') || menu.is_empty() {
+            return false;
+        }
+        // A literal compound can already have a complete first word
+        // even when the current preedit has not settled on that spelling.
+        let compound = menu[0]
+            .split_at_checked(reading.len())
+            .filter(|(head, tail)| is_full_katakana_surface(head) && tail.chars().nth(2).is_some());
+        let mut suffix = None;
+        let mut best = None;
+        let mut name_cost = i32::MAX;
+        dict.for_each_exact(reading, |e| {
+            if let Some((head, tail)) = compound
+                && e.surface == head
+                && e.word_cost <= 6800
+                && matches!(e.left_id, 1841 | 1851 | 1920 | 1924..=1929 | 1931)
+            {
+                suffix = Some(tail);
+            }
+            if e.surface == shown && matches!(e.left_id, 1921..=1928) {
+                name_cost = name_cost.min(e.word_cost);
+            }
+            if best.is_none_or(|old: CompactEntry| old.word_cost > e.word_cost)
+                && Base::accepts(e, reading, shown, menu)
+            {
+                best = Some(e);
+            }
+        });
+        if let Some(tail) = suffix
+            && entries.iter().any(|e| {
+                e.surface == menu[0]
+                    && e.reading
+                        .strip_prefix(reading)
+                        .is_some_and(|r| self.has_exact_entry(r, tail))
+            })
+        {
+            return true;
+        }
+        let Some(e) = best else { return false };
+        let base = Base {
+            word: e.surface,
+            cost: e.word_cost,
+            loan: is_full_katakana_surface(e.surface),
+            name: name_cost <= e.word_cost,
+        };
+        let mut found = false;
+        for e in entries {
+            let Some(rest) = e.reading.strip_prefix(reading) else {
+                continue;
+            };
+            if !menu.iter().any(|s| s == e.surface) {
+                continue;
+            }
+            found = true;
+            if !rest.is_empty() && base.favors_extension(self, e, rest, menu.len() == 1) {
+                return false;
+            }
+        }
+        found
+    }
+
+    /// Require a common, independent noun for an already-converted phrase tail.
+    #[must_use]
+    pub fn common_noun_tail(&self, reading: &str, shown: &str) -> bool {
+        let mut found = false;
+        if let Some(dict) = self.bundled {
+            dict.for_each_exact(reading, |e| {
+                found |=
+                    e.surface == shown && matches!(e.left_id, 1841 | 1851) && e.word_cost <= 5000;
+            });
+        }
+        found
+    }
+}

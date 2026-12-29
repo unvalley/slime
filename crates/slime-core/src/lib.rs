@@ -7228,10 +7228,11 @@ impl SlimeEngine {
         .map(|p| (p.surface.as_str(), p.reading.len()))
     }
 
-    fn suggest_words(&mut self, suggestions: &mut Vec<String>, after_boundary: bool) {
+    // Returns true when a learned word supplied the continuation.
+    fn suggest_words(&mut self, suggestions: &mut Vec<String>, after_boundary: bool) -> bool {
         let (lead_len, reading_start) = if after_boundary {
             let Some((lead, start)) = self.completion_boundary(&self.reading) else {
-                return;
+                return false;
             };
             (lead.len(), start)
         } else {
@@ -7262,12 +7263,12 @@ impl SlimeEngine {
                 push_unique(suggestions, joined_live_surface(lead, &surface));
             }
             if !suggestions.is_empty() {
-                return;
+                return true;
             }
         }
         let entries = self.word_completions.lookup(&self.dictionary, reading);
         if entries.is_empty() {
-            return;
+            return false;
         }
         let preserve_word = !lead.is_empty()
             && tail.ends_with(is_kanji_character)
@@ -7284,7 +7285,7 @@ impl SlimeEngine {
             {
                 push_unique(suggestions, joined_live_surface(lead, surface));
             }
-            return;
+            return false;
         }
         for entry in entries {
             if !entry.surface.starts_with(tail)
@@ -7300,6 +7301,7 @@ impl SlimeEngine {
                 break;
             }
         }
+        false
     }
 
     // A partial noun can look like a complete word (登記 at とうき).
@@ -7471,16 +7473,47 @@ impl SlimeEngine {
         }
     }
 
-    // Wait for the next key before extending a finished loanword. Check
-    // the actual marked word after merging all sources, including history
-    // and phrase continuations, so a fallback cannot reopen the panel.
-    fn completed_word_needs_no_menu(&self, suggestions: &[String]) -> bool {
+    // Compare the noun after a confirmed boundary, including short
+    // kana leads that the live converter does not promote to a segment.
+    fn finished_phrase_tail(&self, reading: &str, shown: &str, menu: &[String]) -> bool {
+        let Some((lead, offset)) = self.completion_boundary(reading).or_else(|| {
+            let (i, particle) = shown.rmatch_indices(is_likely_particle_character).next()?;
+            let lead = &shown[..i + particle.len()];
+            reading.starts_with(lead).then_some((lead, lead.len()))
+        }) else {
+            return false;
+        };
+        let Some(word) = shown.strip_prefix(lead) else {
+            return false;
+        };
+        word.chars()
+            .filter(|&c| is_kanji_character(c))
+            .nth(1)
+            .is_some()
+            && menu.iter().all(|s| {
+                s.starts_with(shown)
+                    || lead
+                        .chars()
+                        .next_back()
+                        .filter(|&c| is_likely_particle_character(c))
+                        .is_some_and(|ch| {
+                            s.split_once(ch)
+                                .is_some_and(|(_, tail)| tail.starts_with(word))
+                        })
+            })
+            && self.dictionary.common_noun_tail(&reading[offset..], word)
+    }
+
+    // Filter the merged menu once so that a fallback cannot reopen it.
+    // Learned completions have stronger evidence than dictionary guesses.
+    fn completed_word_needs_no_menu(&self, suggestions: &mut Vec<String>, automatic: bool) -> bool {
         let pending = self.romaji.pending();
         if !matches!(pending, "" | "n" | "nn") {
             return false;
         }
         let shown = self.tail_preedit();
-        if suggestions.iter().all(|s| s == &shown) {
+        suggestions.retain(|s| s != &shown);
+        if suggestions.is_empty() {
             return true;
         }
         let reading = if pending.is_empty() {
@@ -7488,6 +7521,21 @@ impl SlimeEngine {
         } else {
             &self.resolved_reading()
         };
+        if automatic && reading.len() >= 3 * 'あ'.len_utf8() {
+            if self.word_completions.prefix_bytes == self.reading.len()
+                && self.dictionary.standalone_word_preferred(
+                    reading,
+                    &shown,
+                    &self.word_completions.entries,
+                    suggestions,
+                )
+            {
+                return true;
+            }
+            if self.finished_phrase_tail(reading, &shown, suggestions) {
+                return true;
+            }
+        }
         let (lead, word) = if self.preferences.live_conversion {
             let lead = shown.trim_end_matches(is_katakana_character);
             (lead, &shown[lead.len()..])
@@ -7542,6 +7590,7 @@ impl SlimeEngine {
         }
 
         let mut suggestions = Vec::with_capacity(9);
+        let mut automatic = false;
         let mut reverse_target = self.reading.clone();
         reverse_target.push_str(self.romaji.pending());
         for surface in self.english_reverse_surfaces(&reverse_target) {
@@ -7585,15 +7634,16 @@ impl SlimeEngine {
                 }
             }
             if suggestions.is_empty() {
-                self.suggest_words(&mut suggestions, false);
+                automatic = !self.suggest_words(&mut suggestions, false);
                 if suggestions.is_empty() {
-                    self.suggest_words(&mut suggestions, true);
+                    automatic = !self.suggest_words(&mut suggestions, true);
                     self.add_noun_continuations(&mut suggestions);
                 }
             }
         }
 
-        if !suggestions.is_empty() && self.completed_word_needs_no_menu(&suggestions) {
+        if !suggestions.is_empty() && self.completed_word_needs_no_menu(&mut suggestions, automatic)
+        {
             suggestions.clear();
         }
         let mut actions = Vec::with_capacity(2);
@@ -11814,6 +11864,98 @@ mod tests {
                 engine
                     .handle(InputEvent::AcceptCandidate)
                     .contains(&SlimeAction::Commit(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn finished_words_wait_for_more_input_across_scripts() {
+        for (keys, shown, more, continuation) in [
+            ("しゃしん", "写真", "しゅ", "写真集"),
+            ("へんかん", "変換", "こ", "変換候補"),
+            ("きょうのしゃしん", "今日の写真", "しゅ", "今日の写真集"),
+            ("かいもの", "買い物", "りす", "買い物リスト"),
+            ("かいしゃ", "会社", "い", "会社員"),
+            ("あくせる", "アクセル", "ぺ", "アクセルペダル"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert_eq!(snapshot.preedit, shown, "{keys}");
+            assert!(snapshot.candidates.is_empty(), "{snapshot:?}");
+            assert_eq!(
+                engine.handle(InputEvent::AcceptCandidate),
+                [SlimeAction::ForwardKey]
+            );
+            type_text(&mut engine, more);
+            assert_eq!(
+                engine.snapshot().candidates.first().map(String::as_str),
+                Some(continuation),
+                "{keys}"
+            );
+            assert!(
+                engine
+                    .handle(InputEvent::AcceptCandidate)
+                    .contains(&SlimeAction::Commit(continuation.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn independent_words_commit_unchanged_and_stems_remain_available() {
+        for (keys, expected) in [
+            ("おもちゃ", "おもちゃ"),
+            ("このしごと", "この仕事"),
+            ("おしゃれ", "おしゃれ"),
+            ("いっぱい", "いっぱい"),
+            ("hennkann", "変換"),
+            ("shigoto", "仕事"),
+            ("akuseru", "アクセル"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert!(snapshot.candidates.is_empty(), "{snapshot:?}");
+            assert!(
+                engine
+                    .handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected.into())),
+                "{keys}"
+            );
+        }
+        for (keys, expected) in [
+            ("めっせ", "メッセージ"),
+            ("きょうし", "教室"),
+            ("かうんた", "カウンタック"),
+            ("すうぉん", "スウォンジー"),
+            ("sukyann", "スキャンダル"),
+            ("しょっ", "ショッピング"),
+        ] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut engine, keys);
+            let snapshot = engine.snapshot();
+            assert!(
+                !snapshot.candidates.contains(&snapshot.preedit),
+                "{snapshot:?}"
+            );
+            assert!(
+                snapshot.candidates.iter().any(|s| s == expected),
+                "{snapshot:?}"
             );
         }
     }

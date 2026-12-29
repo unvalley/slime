@@ -3,6 +3,7 @@
 
 mod compact;
 mod completion;
+mod completion_boundary;
 mod continuations;
 pub use continuations::sentence_context;
 mod pronunciation;

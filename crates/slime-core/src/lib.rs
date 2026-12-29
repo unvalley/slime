@@ -7498,6 +7498,31 @@ impl SlimeEngine {
     // Compare the noun after a confirmed boundary, including short
     // kana leads that the live converter does not promote to a segment.
     fn finished_phrase_tail(&self, reading: &str, shown: &str, menu: &[String]) -> bool {
+        // An extension of the displayed noun can share the menu with
+        // unrelated homophones (休暇を申請 → 休暇を新生児). Require a
+        // dictionary match across the same particle and four full morae.
+        // Shorter fragments may still grow into words (ひょうじ → 標準).
+        if menu.iter().any(|s| s.starts_with(shown))
+            && let Some((i, particle)) = shown.rmatch_indices(is_likely_particle_character).next()
+            && let Some((_, suffix)) = reading.rsplit_once(particle)
+            && suffix
+                .chars()
+                .filter(|&c| !live_conversion::joins_previous_kana(c))
+                .nth(3)
+                .is_some()
+        {
+            let (lead, noun) = shown.split_at(i + particle.len());
+            if noun
+                .chars()
+                .filter(|&c| is_kanji_character(c))
+                .nth(1)
+                .is_some()
+                && menu.iter().all(|s| s.starts_with(lead))
+                && self.dictionary.common_noun_tail(suffix, noun)
+            {
+                return true;
+            }
+        }
         let Some((lead, offset)) = self.completion_boundary(reading).or_else(|| {
             let (i, particle) = shown.rmatch_indices(is_likely_particle_character).next()?;
             let lead = &shown[..i + particle.len()];
@@ -7554,7 +7579,10 @@ impl SlimeEngine {
             {
                 return true;
             }
-            if live_conversion::complete_demonstrative(&self.dictionary, reading, &shown)
+            if self
+                .dictionary
+                .closes_predicate(reading, &shown, suggestions)
+                || live_conversion::complete_demonstrative(&self.dictionary, reading, &shown)
                 || self.finished_phrase_tail(reading, &shown, suggestions)
             {
                 return true;
@@ -12150,6 +12178,49 @@ mod tests {
                     .contains(&SlimeAction::Commit(expected.into()))
             );
         }
+    }
+
+    #[test]
+    fn automatic_suggestions_respect_a_predicate_even_after_a_particle() {
+        for live_conversion in [true, false] {
+            let mut engine = SlimeEngine::bundled();
+            engine.set_preferences(EnginePreferences {
+                live_conversion,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            for keys in [
+                "ariena",
+                "arienai",
+                "ありえない",
+                "これじゃない",
+                "あるじゃん",
+                "あしがおもい",
+                "とてもおもい",
+                "とてもたかい",
+            ] {
+                type_text(&mut engine, keys);
+                let snapshot = engine.snapshot();
+                assert!(snapshot.candidates.is_empty(), "{keys}: {snapshot:?}");
+                engine.clear_composition();
+            }
+            accept_completion(&mut engine, "arienaiza", "アリエナイザー");
+        }
+    }
+
+    #[test]
+    fn learned_completions_can_extend_a_complete_predicate() {
+        let mut engine = SlimeEngine::bundled();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_completion: true,
+            history_learning: true,
+            ..EnginePreferences::default()
+        });
+        for _ in 0..5 {
+            engine.user_data.record("ありえないこと", "あり得ないこと");
+        }
+        accept_completion(&mut engine, "arienai", "あり得ないこと");
     }
 
     #[test]

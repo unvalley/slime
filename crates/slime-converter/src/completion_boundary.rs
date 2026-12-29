@@ -96,6 +96,63 @@ impl Base {
 }
 
 impl Dictionary {
+    /// A whole phrase may start with an inflected verb or contain a
+    /// particle. Its final POS decides whether the predicate is complete,
+    /// even when the suggestion came from a shorter suffix lookup.
+    #[must_use]
+    pub fn closes_predicate(&self, reading: &str, shown: &str, menu: &[String]) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        if !reading.ends_with(['い', 'た', 'す', 'ん', 'な']) {
+            return false;
+        }
+        let mut closed = false;
+        if reading.ends_with('な') {
+            // Before the last い, do not spell a familiar negative as
+            // an unrelated transliteration. A further kana reopens it.
+            if menu.iter().all(|s| is_full_katakana_surface(s)) {
+                dict.visit_completions(reading, 1, |word, e| {
+                    closed |= word.ends_with("ない")
+                        && e.right_id == super::MOZC_NEGATIVE_AUXILIARY_POS_ID
+                        && e.word_cost <= 4000;
+                });
+            }
+            return closed;
+        }
+        dict.for_each_exact(reading, |e| {
+            if e.word_cost > 6500 || !e.surface.ends_with(is_hiragana_character) {
+                return;
+            }
+            let predicate = match e.right_id {
+                super::MOZC_NEGATIVE_AUXILIARY_POS_ID => reading.ends_with("ない"),
+                super::MOZC_DESIDERATIVE_AUXILIARY_POS_ID => reading.ends_with("たい"),
+                super::MOZC_POLITE_AUXILIARY_POS_ID => {
+                    reading.ends_with("です") || reading.ends_with("ます")
+                }
+                super::MOZC_PAST_AUXILIARY_POS_ID => reading.ends_with("た"),
+                super::MOZC_I_ADJECTIVE_ATTRIBUTIVE_POS_ID | 2467 => reading.ends_with('い'),
+                37 => reading.ends_with("じゃん"),
+                _ => false,
+            };
+            // Short kana-only homophones (さくらい → 桜井駅) need
+            // stronger evidence than a multiword predicate.
+            closed |= predicate
+                && (e.word_cost <= 3500
+                    || (e.surface == shown && shown != reading)
+                    || (reading.len() >= 5 * 'あ'.len_utf8()
+                        && (shown == reading
+                            || e.surface
+                                .chars()
+                                .zip(shown.chars())
+                                .take_while(|(a, b)| a == b)
+                                .nth(1)
+                                .is_some()
+                            || e.surface == reading)));
+        });
+        closed
+    }
+
     /// Compare the displayed word with candidates that actually reached
     /// the menu. An exact entry for an unshown homophone is not enough.
     #[must_use]

@@ -7,9 +7,22 @@ use super::{BTreeMap, Entry, HashMap, Path, env, fs};
 // that evidence when proposing a new independent noun.
 fn independent_noun_penalty(left_id: u16) -> i32 {
     match left_id {
-        1841 | 1851 | 1927 => 0,
+        1841 | 1850 | 1851 | 1927 => 0,
         1931 => 6000,
         _ => 3500,
+    }
+}
+
+// Lexicalized nouns such as 機械 and 状況 have their own POS and
+// sometimes a zero cost. Require a longer stem and contextual evidence
+// before preferring them to ordinary nouns with comparable frequency.
+fn noun_cost(entry: &Entry, frequency: u16) -> (i32, usize) {
+    let cost = i32::from(entry.word_cost);
+    let bonus = i32::from(frequency) * 15;
+    if matches!(entry.left_id, 1853..=1898) {
+        (cost.max(6_500) - bonus, 4)
+    } else {
+        (cost - bonus, 3)
     }
 }
 
@@ -47,7 +60,7 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 let surface = entry.surface.as_str();
                 if !matches!(
                     entry.left_id,
-                    1841 | 1851 | 1902 | 1909 | 1913 | 1920 | 1924..=1929 | 1931 | 2040
+                    1841 | 1850 | 1851 | 1853..=1898 | 1902 | 1909 | 1913 | 1920 | 1924..=1929 | 1931 | 2040
                 ) || surface.chars().nth(1).is_none()
                     || !surface
                         .chars()
@@ -58,12 +71,12 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
                 let Some(&freq) = frequencies.get(surface) else {
                     continue;
                 };
-                let cost = i32::from(entry.word_cost) - i32::from(freq) * 15;
+                let (cost, minimum) = noun_cost(entry, freq);
                 if cost > 3500 {
                     continue;
                 }
                 let penalty = independent_noun_penalty(entry.left_id);
-                for n in 1..=5.min(length - 3) {
+                for n in 1..=5.min(length - minimum) {
                     let prefix = &reading[..(length - n) * 'あ'.len_utf8()];
                     // A single extra kana saves little typing. Longer
                     // predictions need stronger lexical evidence.

@@ -278,6 +278,12 @@ pub(super) fn resolve(
     left: &str,
     right: &str,
 ) -> Option<Choice> {
+    if let Some(surface) = super::expressions::exact(reading) {
+        return Some(Choice {
+            surface: surface.to_owned(),
+            contextual: false,
+        });
+    }
     hokan::resolve(dictionary, reading, left, right).or_else(|| {
         collocation(dictionary, reading, left, right)
             .or_else(|| trailing_word(dictionary, reading))
@@ -306,7 +312,13 @@ impl SlimeEngine {
             return Some(format!("{}か", last.surface));
         }
         let (left, right) = self.conversion_contexts(None);
-        let choice = resolve(&self.dictionary, reading, left.unwrap_or_default(), right)?;
+        let choice =
+            resolve(&self.dictionary, reading, left.unwrap_or_default(), right).or_else(|| {
+                super::expressions::partial(reading).map(|surface| Choice {
+                    surface,
+                    contextual: false,
+                })
+            })?;
         if self
             .user_data
             .exact_dictionary_surfaces(reading)

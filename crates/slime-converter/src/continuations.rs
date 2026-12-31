@@ -19,6 +19,75 @@ fn vector(word: &str) -> Option<&'static Vector> {
     DATA.get(start..start + 150)?.try_into().ok()
 }
 
+fn frequency(word: &str) -> Option<u16> {
+    let start = usize::try_from(index().get(word)?).ok()? + 150;
+    Some(u16::from_le_bytes(
+        DATA.get(start..start + 2)?.try_into().ok()?,
+    ))
+}
+
+impl super::Dictionary {
+    /// Only continue a frequent, already displayed word if one of
+    /// its extensions is also common. Leave short fragments alone.
+    #[must_use]
+    pub fn frequent_complete_word(shown: &str, suggestions: &[String]) -> bool {
+        shown.chars().all(|c| matches!(c, '一'..='鿿' | '々'))
+            && suggestions.iter().all(|s| {
+                s.strip_prefix(shown)
+                    .is_some_and(|tail| tail.chars().count() >= 2)
+            })
+            && frequency(shown).is_some_and(|base| {
+                base >= 350
+                    && suggestions
+                        .iter()
+                        .all(|s| frequency(s).is_none_or(|f| f.saturating_add(100) < base))
+            })
+    }
+
+    /// Reorder an existing menu only. A longer compound should not
+    /// jump ahead of its base, even when the tokenizer undercounts it.
+    pub fn prefer_frequent_spelling(menu: &mut [String], lead: &str) {
+        let Some((first, rest)) = menu.split_first() else {
+            return;
+        };
+        let Some(first) = first.strip_prefix(lead) else {
+            return;
+        };
+        let contextual = !lead.is_empty();
+        if contextual && !super::is_full_katakana_surface(first) {
+            return;
+        }
+        // Frequencies are hundredths of a log10 unit. Require at
+        // least a fivefold advantage (eightfold after a particle).
+        let minimum = frequency(first)
+            .unwrap_or_default()
+            .saturating_add(if contextual { 90 } else { 70 })
+            .max(300);
+        if let Some((i, _)) = rest
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| Some((i, w.strip_prefix(lead)?)))
+            .filter(|(_, w)| {
+                !w.starts_with(first)
+                    && (!contextual
+                        || (w.len() >= first.len() && super::is_full_katakana_surface(w)))
+            })
+            .filter_map(|(i, w)| Some((i, frequency(w)?)))
+            .filter(|(_, f)| *f >= minimum)
+            .max_by_key(|(_, f)| *f)
+        {
+            if contextual
+                && let Some(score) = relevance(lead, first)
+                && score >= 180
+                && !super::Dictionary::supports_extension(lead, &menu[i + 1][lead.len()..], score)
+            {
+                return;
+            }
+            menu[..=i + 1].rotate_right(1);
+        }
+    }
+}
+
 fn dot(a: &Vector, b: &Vector) -> i32 {
     let mut sum = 0;
     for (&left, &right) in a.iter().zip(b) {
@@ -138,7 +207,13 @@ pub(crate) fn rank(
             .zip(vector(word))
             .map_or(0, |(a, b)| similarity(a, b));
         let penalty = penalty.parse::<i32>().expect("compiled penalty");
-        let score = cost.parse::<i32>().expect("compiled cost")
+        // A productive construction can be more informative than
+        // the noun before the particle (地域を中心, 子供を対象).
+        let construction = match (lead.chars().next_back(), word) {
+            (Some('を'), "中心" | "対象") | (Some('に'), "申し訳") => 4800,
+            _ => 0,
+        };
+        let score = cost.parse::<i32>().expect("compiled cost") - construction
             + if automatic {
                 // A katakana stem carries phonetic evidence even when
                 // the contextual word is absent from the vector table.

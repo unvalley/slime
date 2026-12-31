@@ -92,6 +92,29 @@ pub(crate) fn extra(pos: u16, surface: &str, cost: i32, prefix: usize, remaining
     if prefix < 3 || remaining > MAX_SUFFIX || cost > 8500 {
         return false;
     }
+    // Long phonetic stems of units and mixed-script place names
+    // (ミリメートル, 西ヨーロッパ) are distinctive past four kana.
+    if pos == 2011 {
+        return prefix >= 5
+            && cost <= 6500
+            && surface.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+    }
+    if matches!(pos, 1924..=1928)
+        && prefix >= 4
+        && cost <= 5000
+        && surface
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '一'..='鿿'))
+        && surface
+            .chars()
+            .skip(1)
+            .filter(|c| matches!(c, 'ァ'..='ヺ'))
+            .nth(1)
+            .is_some()
+    {
+        return true;
+    }
     let common_noun = matches!(pos, 1841 | 1851 | 1929 | 1931);
     let place = matches!(pos, 1924..=1928);
     if !(common_noun || place || matches!(pos, 1920..=1923)) {

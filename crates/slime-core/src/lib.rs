@@ -18,6 +18,7 @@ mod date_time_candidates;
 mod dictionary_packs;
 mod domain_dictionaries;
 mod english_reverse;
+mod expressions;
 mod grammar;
 mod hokan;
 mod homophones;
@@ -5765,6 +5766,7 @@ impl SlimeEngine {
         match pending {
             "n" => {
                 self.reading.ends_with('ん')
+                    || expressions::takes_n_syllable(&self.reading)
                     || preview.sealable_bunsetsu
                     || preview.surface.ends_with("です")
                     || preview.surface.ends_with("ます")
@@ -7413,31 +7415,40 @@ impl SlimeEngine {
     // A partial noun can look like a complete word (登記 at とうき).
     // Resolve the preceding bunsetsu independently when LIVE is still
     // holding it in kana. This must not change the marked text.
-    fn noun_boundary(&self) -> Option<(String, usize)> {
-        let r = &self.reading;
-        if !self.romaji.pending().is_empty()
-            || self.live_preview_suppressed
+    fn noun_boundary(&self, r: &str) -> Option<(String, usize)> {
+        if self.live_preview_suppressed
             || !(5 * 'あ'.len_utf8()..=32 * 'あ'.len_utf8()).contains(&r.len())
         {
             return None;
         }
         let end = r.get(..r.len() - 3 * 'あ'.len_utf8())?;
-        for (i, ch) in end
-            .rmatch_indices(|c| is_live_boundary_particle_character(c) || c == 'ら')
-            .filter(|&(i, ch)| ch != "ら" || r[..i].ends_with('か'))
+        for (offset, particle) in end
+            .char_indices()
+            .rev()
+            .filter_map(|(i, ch)| {
+                if i == 0 {
+                    return None;
+                }
+                let offset = i + ch.len_utf8();
+                let particle = match ch {
+                    'ら' => "から",
+                    'ど' => "など",
+                    'り' => "より",
+                    'け' => "だけ",
+                    'み' => "のみ",
+                    _ if is_live_boundary_particle_character(ch) => &r[i..offset],
+                    _ => return None,
+                };
+                r[..offset]
+                    .ends_with(particle)
+                    .then_some((offset, particle))
+            })
             .take(3)
         {
-            if i == 0 {
-                break;
-            }
-            let offset = i + ch.len();
             if !self.dictionary.has_noun_continuations(&r[offset..]) {
                 continue;
             }
             let prefix = &r[..offset];
-            // A two-kana particle is a boundary only when the
-            // conversion preserves both kana (から, not 殻).
-            let particle = if ch == "ら" { "から" } else { ch };
             // A demonstrative or formal noun before a particle can be
             // complete even without kanji. Do not guess at arbitrary
             // kana boundaries inside an unfinished word.
@@ -7468,10 +7479,26 @@ impl SlimeEngine {
     }
 
     fn add_noun_continuations(&self, suggestions: &mut Vec<String>) {
-        let Some((lead, offset)) = self.noun_boundary() else {
+        let r = match self.romaji.pending() {
+            "" => &self.reading,
+            "nn" if suggestions.is_empty() => &self.resolved_reading(),
+            _ => return,
+        };
+        let Some((lead, offset)) = self.noun_boundary(r) else {
             return;
         };
-        let suffix = &self.reading[offset..];
+        let suffix = &r[offset..];
+        // Inferred boundaries and a freshly flushed nasal lack the
+        // normal visible checkpoints. A longer complete noun (東京,
+        // ワシントン) is stronger evidence than a speculative compound.
+        let nasal = self.romaji.pending() == "nn";
+        if suggestions.is_empty()
+            && (nasal || !lead.contains(is_live_converted_character))
+            && suffix.len() >= 5 * 'あ'.len_utf8()
+            && self.dictionary.has_exact_reading(suffix)
+        {
+            return;
+        }
         if !suggestions.is_empty()
             && (suggestions.iter().any(|s| !s.starts_with(&lead))
                 || !self
@@ -7484,6 +7511,16 @@ impl SlimeEngine {
         let mut words = self
             .dictionary
             .noun_continuations(suffix, &lead, suggestions.is_empty());
+        // An ambiguous loanword after nn can be a complete word
+        // itself (プリン). Require semantic support before popping up.
+        if nasal
+            && let Some(&(_, first)) = words.first()
+            && first.chars().all(is_katakana_character)
+            && (words.len() >= 3 || self.dictionary.has_exact_reading(suffix))
+            && !Dictionary::supports_extension(&lead, first, 180)
+        {
+            return;
+        }
         // A complete loanword can also start an unrelated longer one.
         // Only offer such extensions when they fit the context at least
         // as well as the word already visible (電車のホーム).
@@ -7524,6 +7561,9 @@ impl SlimeEngine {
             suggestions.retain(|s| s[lead.len()..].starts_with(tail));
         }
         self.merge_noun_completions(&words, &lead, suffix, suggestions);
+        if suggestions.len() > 1 {
+            Dictionary::prefer_frequent_spelling(suggestions, &lead);
+        }
     }
 
     fn merge_noun_completions(
@@ -7656,6 +7696,9 @@ impl SlimeEngine {
             &self.resolved_reading()
         };
         if automatic {
+            if expressions::exact(reading).is_some() {
+                return true;
+            }
             hokan::filter_suggestions(reading, &shown, suggestions);
             if self.live_preview.as_ref().is_some_and(|p| {
                 p.checkpoint_kind == LiveCheckpointKind::Contextual
@@ -7665,6 +7708,12 @@ impl SlimeEngine {
             }
         }
         if automatic && reading.len() >= 3 * 'あ'.len_utf8() {
+            if reading.len() >= 4 * 'あ'.len_utf8()
+                && Dictionary::frequent_complete_word(&shown, suggestions)
+                && self.dictionary.has_exact_entry(reading, &shown)
+            {
+                return true;
+            }
             if self.word_completions.prefix_bytes == self.reading.len()
                 && self.dictionary.standalone_word_preferred(
                     reading,
@@ -7731,6 +7780,15 @@ impl SlimeEngine {
         )
     }
 
+    fn expression_suggestion(&self) -> Option<&'static str> {
+        let (_, surface) = expressions::suggestion(&self.reading, self.romaji.pending())?;
+        self.user_data
+            .exact_dictionary_surfaces(&self.reading)
+            .next()
+            .is_none()
+            .then_some(surface)
+    }
+
     fn refresh_completion_actions(&mut self, include_preedit: bool) -> Vec<SlimeAction> {
         let had_completions = self.candidate_kind == Some(CandidateKind::Completion);
         if self.phase() == Phase::Converting {
@@ -7782,7 +7840,11 @@ impl SlimeEngine {
                 }
             }
             if suggestions.is_empty() {
-                automatic = !self.suggest_words(&mut suggestions, false);
+                if let Some(surface) = self.expression_suggestion() {
+                    suggestions.push(surface.to_owned());
+                } else {
+                    automatic = !self.suggest_words(&mut suggestions, false);
+                }
                 if suggestions.is_empty() {
                     automatic = !self.suggest_words(&mut suggestions, true);
                     self.add_noun_continuations(&mut suggestions);
@@ -7793,6 +7855,18 @@ impl SlimeEngine {
         if !suggestions.is_empty() && self.completed_word_needs_no_menu(&mut suggestions, automatic)
         {
             suggestions.clear();
+        }
+        if automatic
+            && suggestions.len() > 1
+            && self.romaji.pending().is_empty()
+            && self.word_completions.prefix_bytes == self.reading.len()
+            && self
+                .word_completions
+                .entries
+                .first()
+                .is_some_and(|e| e.reading.starts_with(&self.reading))
+        {
+            Dictionary::prefer_frequent_spelling(&mut suggestions, "");
         }
         let mut actions = Vec::with_capacity(2);
         if suggestions.is_empty() {
@@ -7996,6 +8070,13 @@ impl SlimeEngine {
         }
         let Some(reading) = self.user_data.promote_completion(prefix, surface) else {
             // Never learn the typed prefix as a reading of a longer word.
+            if let Some((reading, word)) = expressions::suggestion(prefix, "")
+                && word == surface
+            {
+                self.user_data.record(reading, surface);
+                self.session_history.record_commit(reading, surface);
+                return;
+            }
             if let Some(entry) = self
                 .dictionary
                 .tab_completions(prefix)
@@ -8006,16 +8087,17 @@ impl SlimeEngine {
                 self.session_history.record_commit(&entry.reading, surface);
                 return;
             }
-            if let Some((lead, offset)) = self.noun_boundary()
+            if let Some((lead, offset)) = self.noun_boundary(&self.reading)
                 && let Some(tail) = surface.strip_prefix(&lead)
                 && let Some((full, word)) = self
                     .dictionary
-                    .noun_continuations(&prefix[offset..], &lead, true)
+                    .noun_continuations(&self.reading[offset..], &lead, true)
                     .into_iter()
-                    .chain(
-                        self.dictionary
-                            .noun_continuations(&prefix[offset..], &lead, false),
-                    )
+                    .chain(self.dictionary.noun_continuations(
+                        &self.reading[offset..],
+                        &lead,
+                        false,
+                    ))
                     .find(|&(_, word)| word == tail)
             {
                 self.user_data.record(full, word);
@@ -9517,10 +9599,39 @@ fn is_likely_particle_character(character: char) -> bool {
 fn is_kana_noun_lead(stem: &str) -> bool {
     matches!(
         stem,
-        "こと" | "もの" | "ため" | "ところ" | "とき" | "はず" | "わけ"
+        "こと"
+            | "もの"
+            | "ため"
+            | "ところ"
+            | "とき"
+            | "はず"
+            | "わけ"
+            | "だけ"
+            | "まで"
+            | "のみ"
+            | "きっかけ"
+            | "かつて"
+            | "さらに"
+            | "いずれ"
+            | "ほとんど"
+            | "たいてい"
+            | "まま"
+            | "すぐ"
+            | "つもり"
+            | "おかげ"
+            | "はじめ"
+            | "うち"
+            | "わずか"
+            | "いくつか"
+            | "さまざま"
     ) || stem
         .strip_prefix(['こ', 'そ', 'あ', 'ど'])
-        .is_some_and(|ending| matches!(ending, "れ" | "れら" | "ちら" | "っち"))
+        .is_some_and(|ending| {
+            matches!(
+                ending,
+                "れ" | "れら" | "ちら" | "っち" | "れまで" | "れから"
+            )
+        })
         || matches!(stem, "ここ" | "そこ" | "あそこ" | "どこ")
 }
 
@@ -12550,6 +12661,47 @@ mod tests {
             "インターネット",
             4 * 'あ'.len_utf8()
         ));
+    }
+
+    #[test]
+    fn noun_context_and_resolved_nasals_survive_reranking() {
+        if !Dictionary::bundled().has_noun_continuations("すぽん") {
+            return;
+        }
+        let mut engine = live_test_engine();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_learning: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        });
+        accept_completion(&mut engine, "kaishanosuponn", "会社のスポンサー");
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("すぽんさー"),
+            ["スポンサー"]
+        );
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("すぽん"),
+            [] as [&str; 0]
+        );
+        for (reading, expected) in [
+            ("おんがくをちゅう", "音楽を中心"),
+            ("ほかのでんり", "他の電力"),
+            ("ほとんどのくりすち", "ほとんどのクリスチャン"),
+        ] {
+            let mut fresh = live_test_engine();
+            fresh.set_preferences(EnginePreferences {
+                live_conversion: true,
+                history_completion: true,
+                ..EnginePreferences::default()
+            });
+            type_text(&mut fresh, reading);
+            assert_eq!(
+                fresh.snapshot().candidates.first().map(String::as_str),
+                Some(expected),
+                "{reading}"
+            );
+        }
     }
 
     #[test]

@@ -762,22 +762,29 @@ fn load_neural_service(model_path: &Path) {
     // Overlap independent model reads without blocking the input thread.
     let path = model_path.with_extension("live");
     let load = || slime_core::SentenceModel::open(&path);
-    let (rescorer, sentence_model) = std::thread::scope(|scope| {
+    let (prepared, sentence_model) = std::thread::scope(|scope| {
         let reader = path.is_file().then(|| {
             std::thread::Builder::new()
                 .name("slime-live-loader".into())
                 .spawn_scoped(scope, load)
         });
-        let rescorer =
-            slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024);
+        // On macOS the full Metal mapping is needed only for scoring.
+        // Validate the same model layout without faulting all weights in
+        // while the user is still composing their first word.
+        #[cfg(target_os = "macos")]
+        let prepared = slime_neural::Rescorer::validate_layout(model_path).map(|()| None);
+        #[cfg(not(target_os = "macos"))]
+        let prepared =
+            slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024)
+                .map(|rescorer| Some(NeuralService { rescorer }));
         let model = match reader {
             Some(Ok(worker)) => worker.join().ok().flatten(),
             Some(Err(_)) => load(),
             None => None,
         };
-        (rescorer, model)
+        (prepared, model)
     });
-    let Ok(rescorer) = rescorer else {
+    let Ok(active) = prepared else {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
     };
@@ -785,7 +792,7 @@ fn load_neural_service(model_path: &Path) {
         let _ = SENTENCE_MODEL.set(model);
     }
     let service = PreparedModel {
-        active: Some(NeuralService { rescorer }),
+        active,
         #[cfg(target_os = "macos")]
         last_use: std::time::Instant::now(),
     };
@@ -3057,6 +3064,18 @@ mod tests {
         let status = unsafe { enable_high_accuracy_neural(handle, &model) };
         assert_eq!(status, STATUS_OK);
         wait_for_neural_model();
+        #[cfg(target_os = "macos")]
+        assert!(
+            super::NEURAL_SERVICE
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .active
+                .is_none()
+        );
         verify_confident_long_neural_conversion(&model);
         verify_neural_learning_strength(&model);
         verify_generative_consensus(&model);

@@ -131,6 +131,30 @@ impl Rescorer {
         if max_parallel_candidates == 0 || kv_cells == 0 {
             return Err("neural runtime bounds must be positive".to_owned());
         }
+        let (model, backend) = Self::open_model(model_path, false)?;
+        Ok(Self {
+            model,
+            backend,
+            max_parallel_candidates,
+            kv_cells,
+        })
+    }
+
+    /// Check GGUF metadata, vocabulary and tensor layout without allocating
+    /// weights. The temporary model cannot escape to a scoring entry point.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend or model layout cannot be loaded.
+    #[cfg(target_os = "macos")]
+    pub fn validate_layout(model_path: &Path) -> Result<(), String> {
+        Self::open_model(model_path, true).map(drop)
+    }
+
+    fn open_model(
+        model_path: &Path,
+        layout_only: bool,
+    ) -> Result<(LlamaModel, LlamaBackend), String> {
         send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
         let backend = LlamaBackend::init()
             .map_err(|error| format!("failed to initialize llama backend: {error}"))?;
@@ -138,14 +162,13 @@ impl Rescorer {
         if std::env::var_os("SLIME_NEURAL_CPU").is_some() {
             model_params = model_params.with_n_gpu_layers(0);
         }
+        if layout_only {
+            model_params = model_params.with_no_alloc(true);
+        }
         let model = LlamaModel::load_from_file(&backend, model_path, &model_params)
             .map_err(|error| format!("failed to load model {}: {error}", model_path.display()))?;
-        Ok(Self {
-            model,
-            backend,
-            max_parallel_candidates,
-            kv_cells,
-        })
+        // Tuple fields are dropped in order, keeping the backend alive.
+        Ok((model, backend))
     }
 
     /// Scores every request. One llama context is created for the whole run.

@@ -7539,7 +7539,10 @@ impl SlimeEngine {
             && (words.len() >= 3 || self.dictionary.has_exact_reading(suffix))
             && !Dictionary::supports_extension(&lead, first, 180)
         {
-            return;
+            if !self.dictionary.strong_loanword_extension(suffix, first) {
+                return;
+            }
+            words.truncate(1);
         }
         // A complete loanword can also start an unrelated longer one.
         // Only offer such extensions when they fit the context at least
@@ -7584,6 +7587,88 @@ impl SlimeEngine {
         if suggestions.len() > 1 {
             Dictionary::prefer_frequent_spelling(suggestions, &lead);
         }
+        self.refine_completion_lead(&r[..offset], &lead, suggestions);
+    }
+
+    // Only revise an existing menu. A boundary remembered while typing
+    // may still contain raw kana after the sentence model resolved it.
+    fn refine_completion_lead(&self, prefix: &str, lead: &str, menu: &mut Vec<String>) {
+        let Some(word) = menu.first().and_then(|s| s.strip_prefix(lead)) else {
+            return;
+        };
+        if let Some(better) = self.corrected_completion_lead(prefix, lead, word)
+            && better != lead
+        {
+            menu[0] = joined_live_surface(&better, word);
+            menu.truncate(1);
+        }
+    }
+
+    fn corrected_completion_lead(&self, prefix: &str, lead: &str, word: &str) -> Option<String> {
+        let particle = lead.chars().next_back()?;
+        let reading = prefix.strip_suffix(particle)?;
+        let stem = lead.strip_suffix(particle)?;
+        if stem.contains(particle) {
+            return None;
+        }
+        let personalized = || {
+            self.user_data.has_personal_spelling(prefix)
+                || self.user_data.has_personal_spelling(reading)
+        };
+        if prefix.len() >= 6 * 'あ'.len_utf8() && stem.contains(is_hiragana) {
+            if personalized() {
+                return None;
+            }
+            let complete = |head: &str| {
+                let content = head.strip_suffix(['と', 'へ']).unwrap_or(head);
+                content.contains(is_live_converted_character)
+                    && !content.contains(is_hiragana)
+                    && !content.contains(|c: char| c.is_ascii_digit())
+            };
+            let shown = self.tail_preedit();
+            if let Some((head, tail)) = shown.split_once(particle)
+                && !tail.is_empty()
+                && head != stem
+                && (complete(head)
+                    || (head.starts_with(is_kanji_character)
+                        && !stem.ends_with(is_live_boundary_particle_character)
+                        && head.chars().next() == stem.chars().next()
+                        && head.chars().filter(|c| is_hiragana(*c)).count()
+                            < stem.chars().filter(|c| is_hiragana(*c)).count()
+                        && !head.contains(|c: char| c.is_ascii_digit())))
+                && !tail.contains(particle)
+            {
+                return Some(format!("{head}{particle}"));
+            }
+            // Prefer a single dictionary spelling to a fragmented
+            // transcription of a name, including unpunctuated forms.
+            if stem.contains(is_katakana_character)
+                && let Some(name) = self.dictionary.exact_loanword(reading)
+            {
+                return Some(format!("{name}{particle}"));
+            }
+            if stem
+                .chars()
+                .rev()
+                .take_while(|&c| is_hiragana(c))
+                .nth(2)
+                .is_some()
+                && let Some(candidate) = self
+                    .dictionary
+                    .candidates_with_limit(prefix, 1)
+                    .into_iter()
+                    .next()
+                && candidate
+                    .surface
+                    .strip_suffix(particle)
+                    .is_some_and(complete)
+            {
+                return Some(candidate.surface);
+            }
+        }
+        self.dictionary
+            .contextual_lead(prefix, lead, word)
+            .filter(|_| !personalized())
     }
 
     fn merge_noun_completions(
@@ -7867,7 +7952,9 @@ impl SlimeEngine {
                 }
                 if suggestions.is_empty() {
                     automatic = !self.suggest_words(&mut suggestions, true);
-                    self.add_noun_continuations(&mut suggestions);
+                    if automatic {
+                        self.add_noun_continuations(&mut suggestions);
+                    }
                 }
             }
         }
@@ -8108,7 +8195,15 @@ impl SlimeEngine {
                 return;
             }
             if let Some((lead, offset)) = self.noun_boundary(&self.reading)
-                && let Some(tail) = surface.strip_prefix(&lead)
+                && let Some(tail) = surface.strip_prefix(&lead).or_else(|| {
+                    // The menu can repair an earlier homophone. Learn
+                    // only a verified dictionary continuation after it.
+                    let particle = lead.chars().next_back()?;
+                    let (head, tail) = surface.split_once(particle)?;
+                    let corrected =
+                        self.corrected_completion_lead(&self.reading[..offset], &lead, tail)?;
+                    (corrected.strip_suffix(particle) == Some(head)).then_some(tail)
+                })
                 && let Some((full, word)) = self
                     .dictionary
                     .noun_continuations(&self.reading[offset..], &lead, true)
@@ -12681,6 +12776,49 @@ mod tests {
             "インターネット",
             4 * 'あ'.len_utf8()
         ));
+    }
+
+    #[test]
+    fn completion_respects_repeated_particles_and_personal_spellings() {
+        let mut engine = live_test_engine();
+        type_text(&mut engine, "おんなのこのきゃらく");
+        assert_eq!(
+            engine.corrected_completion_lead("おんなのこの", "女の子の", "キャラクター"),
+            None
+        );
+        engine.user_data.record("こうぶつ", "鉱物");
+        assert!(engine.user_data.has_personal_spelling("こうぶつ"));
+        assert_eq!(
+            engine.corrected_completion_lead("こうぶつは", "鉱物は", "マシュマロ"),
+            None
+        );
+    }
+
+    #[test]
+    fn context_repairs_only_the_menu_and_learns_the_completed_tail() {
+        if !Dictionary::supports_extension("菓子の", "パッケージ", 250) {
+            return;
+        }
+        let mut engine = live_test_engine();
+        engine.set_preferences(EnginePreferences {
+            live_conversion: true,
+            history_learning: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        });
+        type_text(&mut engine, "かしのぱっけ");
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.candidates, ["菓子のパッケージ"]);
+        assert!(!snapshot.preedit.contains("パッケージ"));
+        engine.handle(InputEvent::AcceptCandidate);
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("ぱっけーじ"),
+            ["パッケージ"]
+        );
+        assert_eq!(
+            engine.user_data.exact_history_surfaces("かしのぱっけ"),
+            [] as [&str; 0]
+        );
     }
 
     #[test]

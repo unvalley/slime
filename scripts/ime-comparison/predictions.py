@@ -66,6 +66,7 @@ def loss_report(groups, outputs, leads, path):
 
 def evaluate(groups, outputs):
     regressions = False
+    more_errors = False
     for name, pairs in [*groups.items(), ("total", sum(groups.values(), []))]:
         print(name, len(pairs))
         print("nonempty", {label: sum(bool(results[romaji(r[:-2])]) for r, _ in pairs)
@@ -77,10 +78,14 @@ def evaluate(groups, outputs):
                                if w in results[romaji(r[:-2])][:rank]}
             print(f"top{rank}", {label: len(v) for label, v in hits.items()})
             if rank == 1:
+                wrong = {}
                 for label, values in outputs.items():
                     shown = sum(bool(values[romaji(r[:-2])]) for r, _ in pairs)
+                    wrong[label] = shown - len(hits[label])
                     print(label, "first when shown", f"{len(hits[label])}/{shown}",
-                          "wrong first", shown - len(hits[label]))
+                          "wrong first", wrong[label])
+                if name == "total" and "previous" in wrong:
+                    more_errors = wrong["Slime"] > wrong["previous"]
             for label in hits.keys() - {"Apple"}:
                 print(label, "only", len(hits[label] - hits["Apple"]),
                       "Apple only", len(hits["Apple"] - hits[label]))
@@ -88,6 +93,8 @@ def evaluate(groups, outputs):
                 regressions |= bool(hits["previous"] - hits["Slime"])
                 print("gained", len(hits["Slime"] - hits["previous"]),
                       "lost", len(hits["previous"] - hits["Slime"]))
+    if more_errors:
+        raise SystemExit("More incorrect first suggestions were shown.")
     if regressions:
         raise SystemExit("Previously correct completions were lost. Review the paired outputs.")
 

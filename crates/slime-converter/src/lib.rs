@@ -2722,7 +2722,7 @@ impl Dictionary {
         if self.bundled.is_none() {
             return Vec::new();
         }
-        continuations::rank(compact::continuations(prefix), lead, automatic)
+        continuations::rank(compact::continuations(prefix), prefix, lead, automatic)
     }
 
     // Only compare costs from the same lexicon. A low cost in an
@@ -2735,6 +2735,12 @@ impl Dictionary {
             }
         });
         cost
+    }
+
+    #[must_use]
+    pub fn exact_loanword(&self, reading: &str) -> Option<String> {
+        let name = literal_katakana_surface(reading)?;
+        self.has_exact_entry(reading, &name).then_some(name)
     }
 
     /// A standalone noun outweighs a competing suffix or verb stem.

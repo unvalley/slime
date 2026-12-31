@@ -26,6 +26,51 @@ fn noun_cost(entry: &Entry, frequency: u16) -> (i32, usize) {
     }
 }
 
+fn ordinary_noun(pos: u16) -> bool {
+    matches!(pos,1841|1850|1851|1853..=1898|1902|1909|1913|1920|1924..=1929|1931|2040)
+}
+
+// The negative penalty tags entries which require evidence from the
+// neighboring word. Never overwrite a regular noun with the same spelling.
+fn continuation(
+    entry: &Entry,
+    peers: &[Entry],
+    frequency: Option<u16>,
+) -> Option<(i32, usize, i32)> {
+    let surface = &entry.surface;
+    if surface.chars().nth(1).is_none()
+        || !surface.chars().any(|c| matches!(c,'ァ'..='ヺ'|'一'..='鿿'))
+    {
+        return None;
+    }
+    let (freq, penalty) = if ordinary_noun(entry.left_id) {
+        (frequency?, independent_noun_penalty(entry.left_id))
+    } else {
+        let name = matches!(entry.left_id, 1921..=1923)
+            && frequency.is_some_and(|f| f >= 300)
+            && surface.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+        // A compound verb stem can be a noun (読み聞かせ). Tokenizers
+        // often count its components separately, so allow missing counts.
+        let nominal = matches!(entry.left_id, 701 | 836)
+            && entry.word_cost <= 5500
+            && surface
+                .chars()
+                .filter(|c| matches!(c, '一'..='鿿'))
+                .nth(1)
+                .is_some();
+        if !(name || nominal)
+            || peers
+                .iter()
+                .any(|e| e.surface == entry.surface && ordinary_noun(e.left_id))
+        {
+            return None;
+        }
+        (frequency.unwrap_or(250), -1)
+    };
+    let (cost, minimum) = noun_cost(entry, freq);
+    (cost <= 3500).then_some((cost, minimum, penalty))
+}
+
 pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
     println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_FREQUENCIES");
 
@@ -58,24 +103,11 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
             }
             for entry in entries {
                 let surface = entry.surface.as_str();
-                if !matches!(
-                    entry.left_id,
-                    1841 | 1850 | 1851 | 1853..=1898 | 1902 | 1909 | 1913 | 1920 | 1924..=1929 | 1931 | 2040
-                ) || surface.chars().nth(1).is_none()
-                    || !surface
-                        .chars()
-                        .any(|c| matches!(c, 'ァ'..='ヺ' | '一'..='鿿'))
-                {
-                    continue;
-                }
-                let Some(&freq) = frequencies.get(surface) else {
+                let Some((cost, minimum, penalty)) =
+                    continuation(entry, entries, frequencies.get(surface).copied())
+                else {
                     continue;
                 };
-                let (cost, minimum) = noun_cost(entry, freq);
-                if cost > 3500 {
-                    continue;
-                }
-                let penalty = independent_noun_penalty(entry.left_id);
                 for n in 1..=5.min(length - minimum) {
                     let prefix = &reading[..(length - n) * 'あ'.len_utf8()];
                     // A single extra kana saves little typing. Longer
@@ -91,10 +123,13 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
             }
         }
         for (prefix, mut entries) in groups {
-            entries.sort_unstable();
+            entries.sort_unstable_by_key(|&(s, r, w, p)| (p < 0, s, r, w, p));
             let mut emitted = Vec::with_capacity(20);
             for (score, reading, surface, penalty) in entries {
-                if score > 3500 || emitted.len() >= 20 {
+                if score > 3500 {
+                    continue;
+                }
+                if emitted.len() >= 20 {
                     break;
                 }
                 if emitted.contains(&surface) {
@@ -134,6 +169,23 @@ pub(super) fn write(words: &BTreeMap<String, Vec<Entry>>, output: &Path) {
 // Word vectors are normalized and quantized offline. The FST contains
 // offsets only, so startup never reads the whole table into the heap.
 fn write_vectors(output: &Path, frequencies: &HashMap<&str, u16>) {
+    // Token frequencies can be present even for loanwords without a
+    // vector. Keep these independent of the LIVE vector vocabulary.
+    let mut kana = fst::MapBuilder::memory();
+    let mut entries: Vec<_> = frequencies
+        .iter()
+        .filter(|(w, f)| **f >= 150 && w.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー')))
+        .collect();
+    entries.sort_unstable();
+    for (word, freq) in entries {
+        kana.insert(word, u64::from(*freq))
+            .expect("sorted katakana keys");
+    }
+    fs::write(
+        output.join("katakana.fst"),
+        kana.into_inner().expect("katakana frequencies"),
+    )
+    .expect("write katakana frequencies");
     println!("cargo::rerun-if-env-changed=SLIME_COMPLETION_VECTORS");
     let mut index = fst::MapBuilder::memory();
     let mut data = Vec::new();

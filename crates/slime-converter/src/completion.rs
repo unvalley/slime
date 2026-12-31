@@ -40,6 +40,18 @@ pub(crate) fn eligible(pos: u16, surface: &str, cost: i32, short: bool) -> bool 
             && surface.contains('の')
             && surface.contains(|c| matches!(c, '一'..='鿿'));
     }
+    // Lexicalized 大 compounds with okurigana (大喜び) can be
+    // complete words even when the left side has a prefix POS.
+    if pos == 2616 {
+        return !short
+            && cost <= 3500
+            && surface.ends_with(|c| matches!(c, 'ぁ'..='ゖ'))
+            && surface
+                .chars()
+                .filter(|c| matches!(c, '一'..='鿿'))
+                .nth(1)
+                .is_some();
+    }
     let heading = pos == 2639 && surface.starts_with('第');
     let proper = matches!(pos, 1920 | 1924..=1928);
     if !heading && !proper && !matches!(pos, 1841 | 1851 | 1931 | 1929) {

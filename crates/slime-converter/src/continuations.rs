@@ -26,7 +26,92 @@ fn frequency(word: &str) -> Option<u16> {
     ))
 }
 
+fn spelling_frequency(word: &str) -> u16 {
+    static KANA: OnceLock<fst::Map<&'static [u8]>> = OnceLock::new();
+    if super::is_full_katakana_surface(word) {
+        let map = KANA.get_or_init(|| {
+            fst::Map::new(&include_bytes!(concat!(env!("OUT_DIR"), "/katakana.fst"))[..])
+                .expect("katakana index")
+        });
+        return map
+            .get(word)
+            .and_then(|v| u16::try_from(v).ok())
+            .unwrap_or_default();
+    }
+    frequency(word).unwrap_or_default()
+}
+
 impl super::Dictionary {
+    #[must_use]
+    pub fn strong_loanword_extension(&self, prefix: &str, word: &str) -> bool {
+        if word.len() < prefix.len() + 2 * 'ア'.len_utf8()
+            || frequency(word).unwrap_or_default() < 350
+        {
+            return false;
+        }
+        let mut complete = false;
+        self.for_each_exact(prefix, |e| {
+            complete |=
+                matches!(e.left_id, 1841 | 1851 | 1902 | 1913 | 1929 | 1931) && e.word_cost <= 5500;
+        });
+        !complete
+    }
+
+    #[must_use]
+    pub fn contextual_lead(&self, reading: &str, lead: &str, word: &str) -> Option<String> {
+        let particle = lead.chars().next_back()?;
+        if !matches!(particle, 'の' | 'や' | 'は' | 'と' | 'で') {
+            return None;
+        }
+        let stem = reading.strip_suffix(particle)?;
+        let shown = lead.strip_suffix(particle)?;
+        if stem.len() > 6 * 'あ'.len_utf8()
+            || !shown.contains(|c| matches!(c, '一'..='鿿'|'0'..='9'))
+        {
+            return None;
+        }
+        if shown.ends_with(|c| matches!(c, 'ぁ'..='ゖ')) || shown.chars().nth(1).is_none() {
+            return None;
+        }
+        // Borrow evidence from the long-vowel spelling only when the
+        // written form is missing from the vector vocabulary.
+        let right = vector(word).or_else(|| {
+            let base = word.strip_suffix('イ')?;
+            if !super::is_full_katakana_surface(base) || base.len() < 4 * 'ア'.len_utf8() {
+                return None;
+            }
+            vector(&format!("{base}ー"))
+        })?;
+        let current = vector(shown).map_or(0, |v| similarity(v, right));
+        let threshold = (current + 180).max(250);
+        let mut score = 0;
+        let prior = frequency(shown).unwrap_or_default();
+        let mut best = None;
+        self.for_each_exact(stem, |e| {
+            if matches!(e.left_id, 1841 | 1851)
+                && e.word_cost <= 6000
+                && e.surface != shown
+                && let Some(left) = vector(e.surface)
+                && let Some(freq) = frequency(e.surface)
+                && freq >= 250
+                && (freq.saturating_add(100) >= prior
+                    || (e.word_cost <= 5500 && shown.chars().next() == e.surface.chars().next()))
+            {
+                let strength = similarity(left, right);
+                let weighted = strength + i32::from(freq) * 2;
+                if strength >= threshold
+                    && weighted > score
+                    && (super::is_full_katakana_surface(word)
+                        || (strength >= 350 && current <= 100 && (prior <= 450 || strength > 500)))
+                {
+                    score = weighted;
+                    best = Some(e.surface);
+                }
+            }
+        });
+        best.map(|w| format!("{w}{particle}"))
+    }
+
     /// Only continue a frequent, already displayed word if one of
     /// its extensions is also common. Leave short fragments alone.
     #[must_use]
@@ -54,6 +139,50 @@ impl super::Dictionary {
             return;
         };
         let contextual = !lead.is_empty();
+        let base = spelling_frequency(first);
+        if let Some((i, _)) = rest
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((i, s.strip_prefix(lead)?)))
+            .filter(|(_, w)| {
+                !w.starts_with(first)
+                    && !first.starts_with(w)
+                    && first
+                        .chars()
+                        .zip(w.chars())
+                        .take_while(|(a, b)| a == b)
+                        .nth(1)
+                        .is_some()
+            })
+            .filter_map(|(i, w)| {
+                let freq = spelling_frequency(w);
+                let kana =
+                    super::is_full_katakana_surface(w) && super::is_full_katakana_surface(first);
+                if kana
+                    && freq > base
+                    && first
+                        .chars()
+                        .map(|c| if c == 'ツ' { 'ッ' } else { c })
+                        .eq(w.chars())
+                {
+                    return Some((i, i32::from(freq)));
+                }
+                if contextual {
+                    let score = relevance(lead, w)?;
+                    return (kana
+                        && freq.saturating_add(100) >= base
+                        && score >= 270
+                        && score >= relevance(lead, first)?.saturating_add(180))
+                    .then_some((i, score));
+                }
+                (freq >= 250 && (base == 0 || (kana && freq >= base + 15)))
+                    .then_some((i, i32::from(freq)))
+            })
+            .max_by_key(|(_, score)| *score)
+        {
+            menu[..=i + 1].rotate_right(1);
+            return;
+        }
         if contextual && !super::is_full_katakana_surface(first) {
             return;
         }
@@ -191,6 +320,7 @@ pub(crate) fn relevance(lead: &str, word: &str) -> Option<i32> {
 
 pub(crate) fn rank(
     line: &'static str,
+    prefix: &str,
     lead: &str,
     automatic: bool,
 ) -> Vec<(&'static str, &'static str)> {
@@ -207,6 +337,19 @@ pub(crate) fn rank(
             .zip(vector(word))
             .map_or(0, |(a, b)| similarity(a, b));
         let penalty = penalty.parse::<i32>().expect("compiled penalty");
+        if penalty < 0
+            && (related < 280
+                || (automatic && related < 450 && !lead.contains(|c| matches!(c, 'ァ'..='ヺ'))))
+            && !(automatic
+                && reading
+                    .strip_prefix(prefix)
+                    .is_some_and(|r| r.len() >= 2 * 'あ'.len_utf8())
+                && prefix.ends_with('ん')
+                && frequency(word).is_some_and(|f| f >= 350)
+                && super::is_full_katakana_surface(word))
+        {
+            continue;
+        }
         // A productive construction can be more informative than
         // the noun before the particle (地域を中心, 子供を対象).
         let construction = match (lead.chars().next_back(), word) {
@@ -224,11 +367,22 @@ pub(crate) fn rank(
                 };
                 penalty - related * 14 - phonetic
             } else {
-                -related * 9
+                // The adjective stem penalty also applies to an existing
+                // menu when the particle calls for a nominal (次の...).
+                if penalty == 6000 && lead.ends_with('の') && super::is_full_katakana_surface(word)
+                {
+                    penalty - related * 9
+                } else {
+                    -related * 9
+                }
             };
         results.push((score, reading, word, related, penalty));
     }
     results.sort_unstable();
+    // A speculative personal name may win on context, but should
+    // never crowd out the ordinary alternatives lower in the list.
+    let best = results.first().map(|r| r.2);
+    results.retain(|r| r.4 >= 0 || Some(r.2) == best);
     // A crowded prefix without context or a clear winner should not
     // open a menu. Preserve independently sourced suggestions.
     if automatic && results.len() >= 5 {
@@ -237,6 +391,19 @@ pub(crate) fn rank(
         if related < 240 && results[1].0 - score < required_gap {
             return Vec::new();
         }
+    }
+    // In a relational phrase, undo the phonetic bonus when the
+    // runner-up is an otherwise stronger ordinary noun (Xとの接触).
+    // Only swap existing results after the confidence gate.
+    if automatic
+        && lead.ends_with("との")
+        && results.len() >= 2
+        && super::is_full_katakana_surface(results[0].2)
+        && results[1].4 == 0
+        && results[1].2.chars().all(|c| matches!(c, '一'..='鿿'))
+        && results[1].0 - results[0].0 < 2400
+    {
+        results.swap(0, 1);
     }
     results
         .into_iter()
@@ -252,25 +419,25 @@ mod tests {
     #[test]
     fn ambiguous_automatic_predictions_require_evidence() {
         let crowded = "5\t0\tかいかん\t会館\t1\t0\tかいかん\t開館\t7\t0\tかいかく\t改革\t3\t0\tかいかい\t開会\t8\t0\tかいかん\t快感";
-        assert_eq!(rank(crowded, "", true), [] as [(&str, &str); 0]);
-        assert_eq!(rank(crowded, "", false)[0].1, "開館");
+        assert_eq!(rank(crowded, "", "", true), [] as [(&str, &str); 0]);
+        assert_eq!(rank(crowded, "", "", false)[0].1, "開館");
         let terms = "1\t3500\tしょうじ\t庄司\t500\t0\tしょうじ\t障子";
-        assert_eq!(rank(terms, "", true)[0].1, "障子");
-        assert_eq!(rank(terms, "", false)[0].1, "庄司");
+        assert_eq!(rank(terms, "", "", true)[0].1, "障子");
+        assert_eq!(rank(terms, "", "", false)[0].1, "庄司");
     }
 
     #[test]
     fn bounded_menu_keeps_full_readings_and_uses_cost_without_context() {
         let entries = "5\t0\tかいかん\t会館\t1\t0\tかいかん\t開館\t7\t0\tかいかく\t改革\t3\t0\tかいかい\t開会";
         assert_eq!(
-            rank(entries, "", false),
+            rank(entries, "", "", false),
             [
                 ("かいかん", "開館"),
                 ("かいかい", "開会"),
                 ("かいかん", "会館")
             ]
         );
-        assert_eq!(rank("", "図書館の", true), [] as [(&str, &str); 0]);
+        assert_eq!(rank("", "", "図書館の", true), [] as [(&str, &str); 0]);
     }
 
     #[test]

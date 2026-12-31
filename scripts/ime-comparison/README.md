@@ -328,3 +328,23 @@ python3 scripts/ime-comparison/live_losses.py --bundle "$BASE_APP" \
 基準版が不正解で、Apple または旧版が正解した文を1行ずつ出力する。
 両方に該当する文も1回だけ記録する。新たな失点や表示の変化は上記の
 transitions.py で全件、補完は predictions.py で別に検証する。
+
+### 手元の MDX 記事を使うライブ変換テスト
+
+記事ディレクトリから日本語の連続部分を抽出し、かなを1文字ずつ高精度版に渡す。
+辞書は学習用ツールと同じ fugashi と unidic-lite を使う。コード、URL、英数字は
+区切りとして扱い、同じ表記は一度だけ再生する。読みの自動推定には誤りがあり、
+表記揺れも含むので、一致率と打鍵中の揺れを分けて見る。
+
+```sh
+s=scripts/ime-comparison
+out="$(mktemp -d)"
+uv run --no-project --python 3.12 --with fugashi==1.5.2 --with unidic-lite==1.0.8 \
+  python "$s/prose.py" --articles "$ARTICLES" --bundle "$BASE_APP" --output "$out/base.jsonl"
+python3 "$s/prose.py" --previous "$out/base.jsonl" --bundle "$NEW_APP" \
+  --output "$out/new.jsonl" --strict
+```
+
+比較時は初回と同じ読みを使う。以前一致した最終表記を失った場合や、
+再変更・元の表記への戻りの合計が1区間でも増えた場合は失敗する。
+出力には下書きを含む記事の抜粋・読み・途中表示が入るため、ローカルで保管する。

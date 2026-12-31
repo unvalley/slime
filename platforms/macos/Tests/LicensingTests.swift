@@ -211,21 +211,39 @@ enum LicensingTests {
             "expiration test defaults"
         )
         defer { expiringDefaults.removePersistentDomain(forName: expiringSuiteName) }
-        expiringDefaults.set(
-            now.addingTimeInterval(-7 * 86_400 + 0.05),
-            forKey: "controller-tests.lastValidatedAt"
+        // Keep persisted dates on a whole second. Set the test clock just
+        // before the calendar deadline, independent of the host time zone.
+        expiringDefaults.set(now, forKey: "controller-tests.lastValidatedAt")
+        let deadline = try require(
+            Calendar.current.date(byAdding: .day, value: 7, to: now),
+            "offline deadline"
+        )
+        let beforeDeadline = deadline.addingTimeInterval(-0.05)
+        try expect(
+            SlimeCachedAccessPolicy.status(hasKey: true, lastValidatedAt: now, now: deadline)
+                == .connectionRequired,
+            "offline access must end exactly at the deadline"
         )
         let expiringController = await SlimeAccessController(
             resolution: .configured(configuration),
             validator: FixedValidator(result: true),
             keyStore: MemoryLicenseStore(key: "EXPIRING-KEY"),
             defaults: expiringDefaults,
-            now: { now }
+            now: { beforeDeadline }
         )
-        let allowedBeforeExpiration = await expiringController.allowsInput
-        try expect(allowedBeforeExpiration, "offline access should remain valid until its deadline")
-        try await Task.sleep(nanoseconds: 120_000_000)
-        let statusAfterExpiration = await expiringController.status
+        let initialStatus = await expiringController.status
+        try expect(
+            initialStatus == .offlineGrace(until: deadline),
+            "offline access should remain valid until its deadline"
+        )
+        // The main actor can be queued behind other work on a loaded runner.
+        // Wait for the transition, limiting how long a broken timer can block CI.
+        let timeout = DispatchTime.now() + .seconds(5)
+        var statusAfterExpiration = initialStatus
+        while statusAfterExpiration == initialStatus && DispatchTime.now() < timeout {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            statusAfterExpiration = await expiringController.status
+        }
         try expect(
             statusAfterExpiration == .connectionRequired,
             "offline access must expire while the IME process remains running"

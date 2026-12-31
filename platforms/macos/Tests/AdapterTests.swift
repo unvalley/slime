@@ -703,6 +703,14 @@ enum AdapterTests {
             "number keys should select from the visible candidate page"
         )
 
+        try expect(canCoalesceCompletion(typing: true, visible: false, selected: 0),
+                   "typing may batch an unopened completion popup")
+        try expect(!canCoalesceCompletion(typing: false, visible: false, selected: 0),
+                   "explicit conversion must be immediate")
+        try expect(!canCoalesceCompletion(typing: true, visible: true, selected: 0),
+                   "a visible popup must not show stale candidates")
+        try expect(!canCoalesceCompletion(typing: true, visible: false, selected: 1),
+                   "keyboard navigation must be immediate")
         var layout = CandidatePanelLayout(pageSize: 2)
         let item = CandidatePanelItem(value: "候補", annotation: nil)
         let other = CandidatePanelItem(value: "次", annotation: nil)

@@ -11,6 +11,8 @@ final class SlimeController: IMKInputController {
 
     private let engine: RustEngine
     private let candidatePanel: CandidatePanel
+    private var pendingCompletion: (client: ObjectIdentifier, items: [CandidatePanelItem])?
+    private var completionTask: Task<Void, Never>?
     private var liveTask: Task<Void, Never>?
     private var hasComposition = false
     private var isSegmentedConversion = false
@@ -47,6 +49,7 @@ final class SlimeController: IMKInputController {
     }
 
     deinit {
+        completionTask?.cancel()
         liveTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
@@ -75,10 +78,11 @@ final class SlimeController: IMKInputController {
             }
             return true
         }
-        if !hasComposition,
+        let initialSelection = hasComposition ? nil : inputClient.selectedRange()
+        if let initialSelection,
            inputContextBoundary.shouldReset(
                client: inputClient,
-               selectedRange: inputClient.selectedRange()
+               selectedRange: initialSelection
            )
         {
             resetTransientContext()
@@ -167,7 +171,7 @@ final class SlimeController: IMKInputController {
             return false
         }
 
-        return process(mappedEvent, client: sender)
+        return process(mappedEvent, client: sender, initialSelection: initialSelection)
     }
 
     override func commitComposition(_ sender: Any!) {
@@ -192,7 +196,9 @@ final class SlimeController: IMKInputController {
     }
 
     @discardableResult
-    private func process(_ event: RustEngine.Event, client sender: Any!) -> Bool {
+    private func process(
+        _ event: RustEngine.Event, client sender: Any!, initialSelection: NSRange? = nil
+    ) -> Bool {
         liveTask?.cancel()
         guard let inputClient = sender as? (any IMKTextInput & NSObjectProtocol) else {
             return false
@@ -202,13 +208,21 @@ final class SlimeController: IMKInputController {
             return false
         }
 
-        if case .character = event, !hasComposition {
-            synchronizeExternalDocumentContextIfNeeded(client: inputClient)
+        let typing: Bool
+        if case .character = event {
+            typing = true
+            if !hasComposition {
+                synchronizeExternalDocumentContextIfNeeded(
+                    client: inputClient, initialSelection: initialSelection
+                )
+            }
+        } else {
+            typing = false
         }
 
         do {
             let actions = try engine.process(event)
-            let forwarded = apply(actions, client: inputClient)
+            let forwarded = apply(actions, client: inputClient, typing: typing)
             if !forwarded, case .character = event, hasComposition,
                appliedOptions?.liveConversion == true, appliedOptions?.privateMode == false,
                let marked = actions.last(where: { $0.type == "update_preedit" })?.text,
@@ -304,7 +318,8 @@ final class SlimeController: IMKInputController {
 
     private func apply(
         _ actions: [RustEngine.Action],
-        client inputClient: any IMKTextInput & NSObjectProtocol
+        client inputClient: any IMKTextInput & NSObjectProtocol,
+        typing: Bool = false
     ) -> Bool {
         var forwarded = false
         let textClient = IMKTextMutationClient(base: inputClient)
@@ -319,6 +334,7 @@ final class SlimeController: IMKInputController {
                     isSegmentedConversion = action.selectedStart != nil
                     replacementRangeOnNextUpdate = nil
                 } else if !compositionState {
+                    cancelPendingCompletion()
                     isSegmentedConversion = false
                 }
                 continue
@@ -331,6 +347,7 @@ final class SlimeController: IMKInputController {
                     action.candidates ?? [],
                     details: action.candidateDetails,
                     selected: action.selected ?? 0,
+                    typing: typing,
                     client: inputClient
                 )
             case "hide_candidates":
@@ -421,6 +438,7 @@ final class SlimeController: IMKInputController {
         _ candidates: [String],
         details: [RustEngine.CandidateDetail]?,
         selected: Int,
+        typing: Bool,
         client inputClient: any IMKTextInput & NSObjectProtocol
     ) {
         let items = candidatePanelItems(candidates: candidates, details: details)
@@ -431,6 +449,28 @@ final class SlimeController: IMKInputController {
 
         candidateValues = items.map(\.value)
         selectedCandidateIndex = selected
+        // Publish the options to the keyboard immediately. Only postpone
+        // opening a new window, for at most one 60 Hz display frame.
+        if canCoalesceCompletion(typing: typing, visible: candidatePanel.isVisible, selected: selected) {
+            pendingCompletion = (ObjectIdentifier(inputClient), items)
+            guard completionTask == nil else { return }
+            completionTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 16_000_000) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                let pending = self.pendingCompletion
+                self.pendingCompletion = nil
+                self.completionTask = nil
+                guard let pending, self.hasComposition,
+                      let current = self.client(), ObjectIdentifier(current) == pending.client,
+                      !secureEventInputIsEnabled()
+                else { return }
+                self.candidatePanel.show(candidates: pending.items, selected: 0) {
+                    self.candidateAnchorRect(client: current)
+                }
+            }
+            return
+        }
+        cancelPendingCompletion()
         candidatePanel.show(candidates: items, selected: selected) {
             candidateAnchorRect(client: inputClient)
         }
@@ -451,7 +491,14 @@ final class SlimeController: IMKInputController {
         }
     }
 
+    private func cancelPendingCompletion() {
+        completionTask?.cancel()
+        completionTask = nil
+        pendingCompletion = nil
+    }
+
     private func hideCandidates() {
+        cancelPendingCompletion()
         candidatePanel.hide()
         candidateValues.removeAll(keepingCapacity: true)
         selectedCandidateIndex = 0
@@ -473,6 +520,7 @@ final class SlimeController: IMKInputController {
     }
 
     private func resetTransientContext() {
+        cancelPendingCompletion()
         liveTask?.cancel()
         inputContextBoundary.clear()
         needsExternalDocumentContext = true
@@ -484,7 +532,7 @@ final class SlimeController: IMKInputController {
     }
 
     private func synchronizeExternalDocumentContextIfNeeded(
-        client inputClient: any IMKTextInput & NSObjectProtocol
+        client inputClient: any IMKTextInput & NSObjectProtocol, initialSelection: NSRange?
     ) {
         guard needsExternalDocumentContext,
               appliedOptions?.privateMode == false
@@ -492,7 +540,7 @@ final class SlimeController: IMKInputController {
             return
         }
         needsExternalDocumentContext = false
-        let selectedRange = inputClient.selectedRange()
+        let selectedRange = initialSelection ?? inputClient.selectedRange()
         let leftContext = precedingDocumentContext(
             selectedRange: selectedRange
         ) { range in
@@ -527,31 +575,25 @@ final class SlimeController: IMKInputController {
                 && NSScreen.screens.contains { $0.frame.contains(point) }
         }
 
+        func lineRect(at index: Int) -> NSRect? {
+            var rect = NSRect.zero
+            inputClient.attributes(forCharacterIndex: index, lineHeightRectangle: &rect)
+            return isUsable(rect) ? rect : nil
+        }
+
+        // Each client query can cross a process boundary. Ask for the
+        // selection only if the start of the marked text is unusable.
         let markedRange = inputClient.markedRange()
+        if markedRange.location != NSNotFound, let rect = lineRect(at: markedRange.location) {
+            return rect
+        }
         let selectedRange = inputClient.selectedRange()
-
-        var characterIndexes: [Int] = []
-        if markedRange.location != NSNotFound {
-            characterIndexes.append(markedRange.location)
+        if selectedRange.location != NSNotFound, selectedRange.location != markedRange.location,
+           let rect = lineRect(at: selectedRange.location) {
+            return rect
         }
-        if selectedRange.location != NSNotFound,
-           !characterIndexes.contains(selectedRange.location)
-        {
-            characterIndexes.append(selectedRange.location)
-        }
-        if !characterIndexes.contains(0) {
-            characterIndexes.append(0)
-        }
-
-        for characterIndex in characterIndexes {
-            var lineHeightRect = NSRect.zero
-            inputClient.attributes(
-                forCharacterIndex: characterIndex,
-                lineHeightRectangle: &lineHeightRect
-            )
-            if isUsable(lineHeightRect) {
-                return lineHeightRect
-            }
+        if markedRange.location != 0, selectedRange.location != 0, let rect = lineRect(at: 0) {
+            return rect
         }
 
         var rangeAttempts: [(range: NSRange, useTrailingEdge: Bool)] = []

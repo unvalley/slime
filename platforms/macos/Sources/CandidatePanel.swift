@@ -92,9 +92,17 @@ final class CandidatePanel {
         }
     }
 
+    var isVisible: Bool { panel.isVisible }
+
     func hide() {
-        panel.orderOut(nil)
+        if panel.isVisible { panel.orderOut(nil) }
     }
+}
+
+// Only the initial, unsolicited popup can be coalesced. Selection and
+// conversion must remain synchronous, including when a popup is pending.
+func canCoalesceCompletion(typing: Bool, visible: Bool, selected: Int) -> Bool {
+    typing && !visible && selected == 0
 }
 
 struct CandidatePanelLayout {

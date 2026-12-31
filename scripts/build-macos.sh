@@ -99,7 +99,7 @@ rm -rf "$bundle_dir"
 mkdir -p "$macos_dir" "$frameworks_dir" "$resources_dir"
 
 swiftc \
-  -swift-version 5 \
+  -O -whole-module-optimization -swift-version 5 \
   -module-name Slime \
   -import-objc-header "$workspace_dir/crates/slime-ffi/include/slime_ffi.h" \
   -framework AppKit \

@@ -21,6 +21,18 @@ fn fixed_part(prefix: &LiveStablePrefix) -> &str {
 }
 
 impl SlimeEngine {
+    pub(super) fn repeats_held_word(&self, held: &LiveStablePrefix, shown: &str) -> bool {
+        let Some(tail) = self.reading.strip_prefix(&held.reading) else {
+            return false;
+        };
+        let prefix = held.surface.trim_end_matches(super::is_kanji_character);
+        !tail.is_empty()
+            && prefix.len() < held.surface.len()
+            && shown
+                .strip_prefix(prefix)
+                .is_some_and(|word| word.starts_with(tail))
+    }
+
     // Display-only continuity. A temporary loss of lattice coverage must
     // not erase several converted characters, then paint them back on
     // the next key. Never feed the retained surface back into ranking.
@@ -86,7 +98,21 @@ impl SlimeEngine {
             && surface.ends_with(super::is_live_converted_character)
             && self.dictionary.has_exact_entry(reading, surface)
             && self.dictionary.has_surface_continuation(new, surface);
-        if speculative || weak_noun_swap || rollback || short_gap {
+        // A repeated noun can disappear between its two occurrences
+        // (一歩 → いっぽい → 一歩一歩). Only hold while the entire
+        // exposed kana suffix is a partial repetition of the same word.
+        let repeating = !tail.is_empty()
+            && changed.ends_with(super::is_kanji_character)
+            && changed.chars().nth(1).is_some()
+            && new[offset..].strip_suffix(tail).is_some_and(|word| {
+                word.starts_with(tail)
+                    && word != tail
+                    && reading.ends_with(word)
+                    && self.dictionary.has_exact_entry(word, changed)
+                    // 一派 + い must remain eligible for いっぱい.
+                    && self.dictionary.has_exact_reading(&word.repeat(2))
+            });
+        if speculative || weak_noun_swap || rollback || short_gap || repeating {
             self.held_preview = Some(LiveStablePrefix {
                 reading: reading.clone(),
                 surface: surface.clone(),

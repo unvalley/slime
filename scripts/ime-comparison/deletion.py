@@ -47,6 +47,8 @@ def main():
     # A finished word does not exercise pending consonants, doubled
     # consonants, or particles inside unfinished compounds.
     probes = keys + [
+        "kaiginomaenitan", "shiboukouniippoippo", "tsuginogamennnisusumu",
+        "kouhonoseidowoageru", "rannpugatenntou", "yuusyoukouhonohittoukaku",
         "tashikameruhitsuyougaaru", "pasokonnnosettei", "sakkinaiteita",
         "zettai", "kyoujuuni", "gakkou", "nyuuryokuchuu", "hora,hokannnoseido",
     ]

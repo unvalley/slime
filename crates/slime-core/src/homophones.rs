@@ -36,8 +36,26 @@ fn senses(head: &str) -> &'static [Sense] {
             Sense {
                 word: "精度",
                 preceding: &[
-                    "変換", "入力", "補完", "認識", "測定", "予測", "検索", "検出", "分析", "翻訳",
-                    "計測", "表示", "判定",
+                    "変換",
+                    "入力",
+                    "補完",
+                    "認識",
+                    "測定",
+                    "予測",
+                    "検索",
+                    "検出",
+                    "分析",
+                    "翻訳",
+                    "計測",
+                    "表示",
+                    "判定",
+                    "候補",
+                    "変換候補",
+                    "補完候補",
+                    "回答",
+                    "推定",
+                    "診断",
+                    "照合",
                 ],
                 cues: &[
                     ("を", "あげる", "上げる"),
@@ -94,15 +112,113 @@ fn senses(head: &str) -> &'static [Sense] {
                 ("の", "けんせつ", "建設"),
             ],
         }],
+        "てんとう" => TENTOU,
         _ => &[],
     }
+}
+
+const TENTOU: &[Sense] = &[
+    Sense {
+        word: "点灯",
+        preceding: &[
+            "ライトが",
+            "電気が",
+            "ランプが",
+            "照明が",
+            "ライトを",
+            "照明を",
+            "ランプを",
+            "信号が",
+        ],
+        cues: &[("を", "かくにん", "確認")],
+    },
+    Sense {
+        word: "店頭",
+        preceding: &["店舗", "店", "書店", "販売店", "ショップ"],
+        cues: &[
+            ("で", "はんばい", "販売"),
+            ("で", "こうにゅう", "購入"),
+            ("に", "ならぶ", "並ぶ"),
+        ],
+    },
+    Sense {
+        word: "転倒",
+        preceding: &["滑って", "つまずいて", "滑らせて", "自転車で", "転んで"],
+        cues: &[("の", "きけん", "危険"), ("を", "ふせぐ", "防ぐ")],
+    },
+];
+
+// Use the same cues before the final kana. This suppresses a fleeting
+// テント after ランプが without inhibiting the noun in 冬のテント.
+pub(super) fn pending_homophone(left: &str, partial: &str) -> bool {
+    let previous = left.strip_suffix('の').unwrap_or(left);
+    HEADS.iter().any(|head| {
+        super::is_one_kana_extension(partial, head)
+            && senses(head)
+                .iter()
+                .any(|sense| sense.preceding.iter().any(|w| previous.ends_with(w)))
+    })
+}
+
+const HEADS: &[&str] = &["せいど", "かんじ", "こうじょう", "てんとう"];
+
+// Reuse the same left-context evidence inside a single composition.
+// Only replace a complete final segment after a confirmed boundary.
+fn trailing_word(dictionary: &Dictionary, reading: &str) -> Option<String> {
+    // Only the last three kana can be a partial neighbor. Check each
+    // possible boundary once even when the preedit is a long sentence.
+    if reading.len() < 5 * 'あ'.len_utf8() {
+        return None;
+    }
+    let (head, tail) = std::iter::once(reading.len())
+        .chain(
+            reading
+                .char_indices()
+                .rev()
+                .take(3)
+                .filter_map(|(i, c)| super::is_likely_particle_character(c).then_some(i)),
+        )
+        .find_map(|end| {
+            let (phrase, tail) = reading.split_at(end);
+            let &head = HEADS.iter().find(|&&h| {
+                phrase
+                    .strip_suffix(h)
+                    .is_some_and(|prefix| prefix.ends_with(['の', 'が', 'を', 'て', 'で']))
+            })?;
+            Some((head, tail))
+        })?;
+    let mut best = dictionary.convert_best(&reading[..reading.len() - tail.len()])?;
+    let last = best.segments.last()?;
+    if last.reading != head {
+        return None;
+    }
+    let start = best.surface.len() - last.surface.len();
+    let left = &best.surface[..start];
+    let word = collocation(dictionary, head, left, "")?;
+    if !tail.is_empty() {
+        let sense = senses(head).iter().find(|s| s.word == word)?;
+        let mut chars = tail.chars();
+        let link = chars.next()?;
+        let fragment = chars.as_str();
+        if !fragment.is_empty()
+            && !sense.cues.iter().any(|(links, kana, _)| {
+                links.contains(link) && kana.starts_with(fragment) && *kana != fragment
+            })
+        {
+            return None;
+        }
+    }
+    best.surface.replace_range(start.., &word);
+    best.surface.push_str(tail);
+    Some(best.surface)
 }
 
 fn collocation(dictionary: &Dictionary, reading: &str, left: &str, right: &str) -> Option<String> {
     // Require a complete head. A suffix of いい感じ or 社会保障制度
     // must not be reinterpreted in isolation.
-    let head = ["せいど", "かんじ", "こうじょう"]
-        .into_iter()
+    let head = HEADS
+        .iter()
+        .copied()
         .find(|head| reading.starts_with(head))?;
     let rest = &reading[head.len()..];
     let next = if rest.is_empty() {
@@ -163,10 +279,12 @@ pub(super) fn resolve(
     right: &str,
 ) -> Option<Choice> {
     hokan::resolve(dictionary, reading, left, right).or_else(|| {
-        collocation(dictionary, reading, left, right).map(|surface| Choice {
-            surface,
-            contextual: true,
-        })
+        collocation(dictionary, reading, left, right)
+            .or_else(|| trailing_word(dictionary, reading))
+            .map(|surface| Choice {
+                surface,
+                contextual: true,
+            })
     })
 }
 
@@ -227,6 +345,12 @@ mod tests {
     fn the_same_word_pair_can_straddle_a_commit_or_the_cursor() {
         for (left, reading, right, expected) in [
             ("変換の", "せいど", "", "精度"),
+            ("変換候補の", "せいど", "", "精度"),
+            ("", "へんかんこうほのせいど", "", "変換候補の精度"),
+            ("", "こうほのせいどを", "", "候補の精度を"),
+            ("ランプが", "てんとう", "", "点灯"),
+            ("", "てんとう", "で販売", "店頭"),
+            ("自転車で", "てんとう", "", "転倒"),
             ("社会保障", "せいど", "の改善", "制度"),
             ("人事", "せいど", "の改善", "制度"),
             ("", "せいどをあげるため", "", "精度を上げるため"),

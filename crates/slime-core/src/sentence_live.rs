@@ -4,6 +4,7 @@
 use super::{LiveStablePrefix, SlimeEngine, grammar, is_live_converted_character};
 
 mod ranker;
+mod tail;
 const BUCKETS: usize = 1 << 22;
 const WAYS: usize = 8;
 const TAG: u32 = 0x00ff_ffff;
@@ -328,7 +329,8 @@ impl SlimeEngine {
     fn speculative_tail<'a>(&self, p: &'a LiveStablePrefix) -> Option<(&'a str, &'a str)> {
         let lead = p.surface.trim_end_matches(super::is_katakana_character);
         let kana = &p.surface[lead.len()..];
-        if kana.len() < 2 * 'あ'.len_utf8() || !lead.ends_with(super::is_likely_particle_character)
+        if kana.len() < 2 * 'あ'.len_utf8()
+            || !(lead.ends_with(super::is_likely_particle_character) || lead.ends_with('て'))
         {
             return None;
         }
@@ -503,6 +505,9 @@ impl SlimeEngine {
             && !self
                 .user_data
                 .has_personalization_in_reading(reading, false)
+            && !self
+                .user_data
+                .has_personalization_in_reading(reading, false)
     }
 
     // A complete particle can disambiguate the previous word even
@@ -555,7 +560,8 @@ impl SlimeEngine {
         // prefix is being extended. A fresh hypothesis supersedes it.
         let repair = previous
             .filter(|fixed| {
-                super::is_one_kana_extension(&visible.reading, &fixed.reading)
+                fixed.reading.len() > visible.reading.len()
+                    && fixed.reading.starts_with(&visible.reading)
                     && self.reading.starts_with(&fixed.reading)
             })
             .or_else(|| {
@@ -569,6 +575,7 @@ impl SlimeEngine {
                         surface,
                     })
             });
+        let repair = repair.or_else(|| self.confirmed_tail(sentence));
         if let Some(sentence) = &mut self.sentence_preview {
             sentence.repaired = repair;
         }
@@ -594,7 +601,7 @@ impl SlimeEngine {
         if !self.can_rank_sentence_reading(&reading) {
             return;
         }
-        let base = self.tail_preedit();
+        let base = self.raw_tail_preedit();
         // The previous sentence preview may end in a provisional fragment.
         // Retaining it would append raw kana to that fragment (件きゅう)
         // even when both the new proposal and the lattice agree on 研究.
@@ -701,25 +708,6 @@ impl SlimeEngine {
             && let Some(suffix) = self.reading.strip_prefix(&p.reading)
         {
             return Some(format!("{lead}{tail}{suffix}{}", self.romaji.preview()));
-        }
-        // One kana past a particle is a weak boundary (のひ → の日 → の秘術).
-        // Keep established dictionary words crossing it, such as 女の子.
-        if self.reading == p.reading
-            && let Some(lead) = p.surface.strip_suffix(super::is_kanji_character)
-            && let Some(link) = lead
-                .chars()
-                .next_back()
-                .filter(|&c| super::is_likely_particle_character(c))
-            && let Some((start, kana)) = p.reading.char_indices().next_back()
-            && p.reading[..start].ends_with(link)
-            && self
-                .dictionary
-                .weak_single_kanji(&p.reading[start..], &p.surface[lead.len()..])
-            && !self
-                .dictionary
-                .has_sentence_word_tail(&p.reading, &p.surface)
-        {
-            return Some(format!("{lead}{kana}{}", self.romaji.preview()));
         }
         if self.romaji.pending() == "nn" && p.reading == self.resolved_reading() {
             return Some(p.surface.clone());

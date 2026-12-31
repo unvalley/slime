@@ -155,6 +155,40 @@ def check_phonetic_tails(engine):
     print(2 * len(checks) + 4 + len(controls), "phonetic tail checks passed")
 
 
+def check_live_tail_continuity(engine):
+    # A late correction at Space is not enough. Check partial displays as
+    # well as the completed word, including the keys after it.
+    checks = [
+        ("かいぎのあと", "会議の後", ("ノア",)),
+        ("まずはしあいのはいりかた", "まずは試合の入り方", ()),
+        ("こうぶつはぶたのかくにとみかん", "好物は豚の角煮とみかん", ("トミカん",)),
+        ("うでまえはおにいちゃんよりうえ", "腕前はお兄ちゃんより上", ()),
+        ("しごとのあと", "仕事の後", ("ノア",)),
+        ("しぼうこうにいっぽいっぽ", "志望校に一歩一歩", ("にいっぽい",)),
+        ("いっぱい", "いっぱい", ("一派い",)),
+        ("じてんしゃでてんとう", "自転車で転倒", ("テント",)),
+        ("らんぷがてんとう", "ランプが点灯", ("テント",)),
+        ("てんとうではんばい", "店頭で販売", ("テントう",)),
+        ("てんとうでこうにゅう", "店頭で購入", ("高にゅう",)),
+        ("しょうひんをてんとうに", "商品を店頭に", ("テントう",)),
+        ("ゆうしょうこうほのひっとうかく", "優勝候補の筆頭格", ("ヒットう",)),
+        ("つぎのがめんにすすむ", "次の画面に進む", ("がめんに",)),
+        ("こうほのせいどをあげる", "候補の精度を上げる", ("制度",)),
+        ("へんかんこうほのせいど", "変換候補の精度", ("制度",)),
+        ("せんきょのせいど", "選挙の制度", ("精度",)),
+        ("かれのな", "彼の名", ()),
+        ("わたしのて", "私の手", ()),
+        ("こんかいのてんと", "今回のテント", ()),
+        ("ふゆのにっと", "冬のニット", ()),
+    ]
+    for reading, expected, rejected in checks:
+        for keys in (reading, romaji(reading)):
+            values = trace(engine, keys)
+            if values[-1] != expected or any(word in value for value in values for word in rejected):
+                raise AssertionError((keys, values[-12:]))
+    print(2 * len(checks), "live tail continuity checks passed")
+
+
 def check_word_pairs(engine):
     pairs = [
         ("せいどをあげる", "精度を上げる"), ("せいどをたかめる", "精度を高める"),
@@ -255,6 +289,7 @@ def main():
     check_live_context(current)
     check_homophones(current)
     check_phonetic_tails(current)
+    check_live_tail_continuity(current)
     check_word_pairs(current)
     check_completion_boundaries(current)
     check_time_expressions(current)

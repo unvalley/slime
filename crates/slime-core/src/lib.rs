@@ -5534,6 +5534,25 @@ impl SlimeEngine {
     }
 
     fn tail_preedit(&self) -> String {
+        let mut text = self.raw_tail_preedit();
+        if self.sentence_model.is_some()
+            && self.preferences.live_conversion
+            && !self.preferences.private_mode
+            && self.settled.is_none()
+            && self.phase() == Phase::Composing
+            && !self.live_preview_suppressed
+            && !self.completion_selected
+            && self.transformed_surface.is_none()
+            // Deleting a pending consonant blocks ranking, but the same
+            // display rule must still apply to the unchanged kana.
+            && self.edit.prefix.is_empty()
+        {
+            self.refine_live_tail(&mut text);
+        }
+        text
+    }
+
+    fn raw_tail_preedit(&self) -> String {
         if self.sentence_preview.is_some()
             && self.settled.is_none()
             && self.phase() == Phase::Composing
@@ -5542,7 +5561,16 @@ impl SlimeEngine {
             && !self.completion_selected
             && let Some(surface) = self.sentence_display()
         {
-            return surface;
+            // Only the literal fallback should defer to a retained
+            // repetition. An independently converted sentence wins.
+            if !self.held_preview.as_ref().is_some_and(|held| {
+                self.live_preview
+                    .as_ref()
+                    .is_some_and(|base| surface.starts_with(&base.surface))
+                    && self.repeats_held_word(held, &surface)
+            }) {
+                return surface;
+            }
         }
         let mut current = self.unsettled_preedit();
         if (self.held_preview.is_some() || self.settled.is_some())

@@ -1013,10 +1013,11 @@ impl LiveCandidateRankingSnapshot {
         if self.request_reopens_stable_prefix(request) {
             return Some(&self.base_surface);
         }
-        self.prefix.as_ref().map_or_else(
-            || Some(self.base_surface.as_str()),
-            |prefix| self.base_surface.strip_prefix(&prefix.surface),
-        )
+        self.prefix
+            .as_ref()
+            .map_or(Some(self.base_surface.as_str()), |prefix| {
+                self.base_surface.strip_prefix(&prefix.surface)
+            })
     }
 
     /// Returns the currently displayed target for a matching worker scope.
@@ -1028,10 +1029,11 @@ impl LiveCandidateRankingSnapshot {
         if self.request_reopens_stable_prefix(request) {
             return Some(&self.display_surface);
         }
-        self.prefix.as_ref().map_or_else(
-            || Some(self.display_surface.as_str()),
-            |prefix| self.display_surface.strip_prefix(&prefix.surface),
-        )
+        self.prefix
+            .as_ref()
+            .map_or(Some(self.display_surface.as_str()), |prefix| {
+                self.display_surface.strip_prefix(&prefix.surface)
+            })
     }
 
     fn reopened_request_changes_are_bounded(
@@ -1483,10 +1485,13 @@ impl LiveCandidateRankingSnapshot {
         if minimum == 0 {
             return true;
         }
-        let Some(base_target_surface) = self.prefix.as_ref().map_or_else(
-            || Some(self.base_surface.as_str()),
-            |prefix| self.base_surface.strip_prefix(&prefix.surface),
-        ) else {
+        let Some(base_target_surface) = self
+            .prefix
+            .as_ref()
+            .map_or(Some(self.base_surface.as_str()), |prefix| {
+                self.base_surface.strip_prefix(&prefix.surface)
+            })
+        else {
             return false;
         };
         base_target_surface
@@ -1533,15 +1538,7 @@ impl LiveCandidateRankingSnapshot {
         &self,
         request: &CandidateRankingRequest,
     ) -> bool {
-        let display_target = if self.request_reopens_stable_prefix(request) {
-            Some(self.display_surface.as_str())
-        } else {
-            self.prefix.as_ref().map_or_else(
-                || Some(self.display_surface.as_str()),
-                |prefix| self.display_surface.strip_prefix(&prefix.surface),
-            )
-        };
-        let Some(display_target) = display_target else {
+        let Some(display_target) = self.display_target_surface_for_request(request) else {
             return false;
         };
         request.candidates.first().is_some_and(|candidate| {
@@ -1633,7 +1630,7 @@ impl LiveCandidateRankingSnapshot {
             return false;
         };
         let terminal_kana = request.reading.chars().last();
-        if candidate.surface == base_target
+        !(candidate.surface == base_target
             || candidate.surface == text_transform::full_katakana(&request.reading)
             || request.reading == "とか"
             || terminal_kana.is_some_and(|last| {
@@ -1643,11 +1640,7 @@ impl LiveCandidateRankingSnapshot {
                 ) && candidate.surface.ends_with(last)
             })
             || (contains_decimal_digit(&candidate.surface)
-                && !contains_decimal_digit(&request.reading))
-        {
-            return false;
-        }
-        true
+                && !contains_decimal_digit(&request.reading)))
     }
 
     /// Generates the bounded dictionary N-best represented by this snapshot.

@@ -5760,12 +5760,22 @@ impl SlimeEngine {
         {
             return true;
         }
-        let Some(preview) = &self.live_preview else {
-            return false;
-        };
         if pending.is_empty() {
             return false;
         }
+        // A consonant still waiting for its vowel supplies no new
+        // evidence to discard the visible katakana prefix.
+        if pending != "n"
+            && pending != "nn"
+            && self.held_preview.as_ref().is_some_and(|h| {
+                self.reading == h.reading && h.surface.ends_with(is_katakana_character)
+            })
+        {
+            return true;
+        }
+        let Some(preview) = &self.live_preview else {
+            return false;
+        };
         if self.reading != preview.reading {
             // Doubled consonants commit っ and keep the consonant pending.
             return self.reading.strip_prefix(&preview.reading) == Some("っ");

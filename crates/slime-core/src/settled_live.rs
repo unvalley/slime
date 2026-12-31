@@ -163,12 +163,13 @@ impl SlimeEngine {
             && surface.chars().nth(1).is_some()
             && surface.contains(super::is_kanji_character)
             && super::expressions::unresolved(new);
-        if super::is_one_kana_extension(reading, &self.reading)
-            && surface.ends_with(super::is_katakana_character)
+        if surface.ends_with(super::is_katakana_character)
+            && (super::is_one_kana_extension(reading, &self.reading)
+                || super::live_conversion::single_mora(tail))
             && !self
                 .user_data
                 .has_personalization_in_reading(&self.reading, false)
-            && let Some(extended) = self.continued_loanword(surface, new)
+            && let Some(extended) = self.continued_loanword(surface, new, tail)
         {
             self.held_preview = Some(LiveStablePrefix {
                 reading: self.reading.clone(),
@@ -203,7 +204,11 @@ impl SlimeEngine {
             return false;
         }
         if new == self.reading {
-            return was_held || super::is_one_kana_extension(reading, &self.reading);
+            // A one-mora noun can be the start of an ordinary word.
+            // An exact reading such as ひととき also outranks 人と + き.
+            return reading.chars().nth(2).is_some()
+                && !self.dictionary.has_exact_reading(&self.reading)
+                && (was_held || super::is_one_kana_extension(reading, &self.reading));
         }
         let Some(replacement) = new.strip_prefix(head) else {
             return false;
@@ -234,21 +239,21 @@ impl SlimeEngine {
 
     // Keep the longest still viable loanword, including the last word
     // of a compound such as テストライブラリ. Never complete untyped kana.
-    fn continued_loanword(&self, surface: &str, new: &str) -> Option<String> {
+    fn continued_loanword(&self, surface: &str, new: &str, tail: &str) -> Option<String> {
         let stem = surface.trim_end_matches(super::is_katakana_character);
         let kana = &surface[stem.len()..];
         let width = 'ア'.len_utf8();
         if kana.len() < 3 * width
             || !new.starts_with(stem)
             || (new.ends_with(super::is_katakana_character) && !new.ends_with('ー'))
-            || self.dictionary.common_written_tail(&self.reading, new)
+            || (!new.ends_with('ー') && self.dictionary.common_written_tail(&self.reading, new))
         {
             return None;
         }
         for len in (3..=10.min(kana.len() / width)).rev() {
             let start = kana.len() - len * width;
             let part = &kana[start..];
-            let Some(at) = self.reading.len().checked_sub(part.len() + width) else {
+            let Some(at) = self.reading.len().checked_sub(part.len() + tail.len()) else {
                 continue;
             };
             let Some(word) = self.reading.get(at..) else {
@@ -437,6 +442,10 @@ mod tests {
             ),
             ("ふぉーまっと", &["フォーマ", "フォーマッ", "フォーマット"]),
             ("らいぶらり", &["ライブ", "ライブラ", "ライブラリ"]),
+            (
+                "こんとりびゅーた",
+                &["コントリビュ", "コントリビュー", "コントリビュータ"],
+            ),
             ("はっぴょうはここ", &["発表は", "発表はこ", "発表はここ"]),
         ] {
             let mut engine = compose("");
@@ -455,9 +464,25 @@ mod tests {
     }
 
     #[test]
+    fn pending_romaji_preserves_the_visible_loanword() {
+        let mut engine = compose("こんとり");
+        for (key, expected) in [
+            ('b', "コントリb"),
+            ('y', "コントリby"),
+            ('u', "コントリビュ"),
+        ] {
+            engine.handle(InputEvent::Character(key));
+            assert_eq!(engine.snapshot().preedit, expected);
+        }
+    }
+
+    #[test]
     fn complete_words_outrank_speculative_particle_boundaries() {
         for (reading, expected) in [
             ("よこはま", "横浜"),
+            ("しはらい", "しはらい"),
+            ("ばっとう", "抜刀"),
+            ("ひととき", "ひととき"),
             ("きがる", "気軽"),
             ("じぶん", "自分"),
             ("あぷりがわ", "アプリ側"),

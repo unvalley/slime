@@ -2662,7 +2662,7 @@ impl Dictionary {
         reading.char_indices().rev().skip(2).take(7).any(|(i, _)| {
             let mut found = false;
             self.for_each_exact(&reading[i..], |entry| {
-                found |= entry.word_cost <= 5500
+                found |= entry.word_cost <= 6000
                     && entry.left_id != 1920
                     && surface.ends_with(entry.surface);
             });

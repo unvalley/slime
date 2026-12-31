@@ -505,9 +505,6 @@ impl SlimeEngine {
             && !self
                 .user_data
                 .has_personalization_in_reading(reading, false)
-            && !self
-                .user_data
-                .has_personalization_in_reading(reading, false)
     }
 
     // A complete particle can disambiguate the previous word even

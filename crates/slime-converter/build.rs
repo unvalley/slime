@@ -16,6 +16,8 @@
 
 #[path = "src/completion.rs"]
 mod completion;
+#[path = "build/connections.rs"]
+mod connections;
 #[path = "build/continuations.rs"]
 mod continuations;
 #[path = "build/ordinals.rs"]
@@ -40,6 +42,8 @@ struct Entry {
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("manifest dir");
     let out_dir = env::var("OUT_DIR").expect("out dir");
+    println!("cargo::rerun-if-changed=build/connections.rs");
+    connections::write(&Path::new(&manifest_dir).join("data"), Path::new(&out_dir));
     let mut by_reading = BTreeMap::new();
     for source in ["mozc-basic.tsv", "slime-compounds.tsv"] {
         let path = Path::new(&manifest_dir).join("data").join(source);

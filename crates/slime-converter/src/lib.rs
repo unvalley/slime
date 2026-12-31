@@ -4,7 +4,9 @@
 mod compact;
 mod completion;
 mod completion_boundary;
+mod connections;
 mod continuations;
+use connections::ConnectionMatrix;
 pub use continuations::sentence_context;
 mod pronunciation;
 mod ranking;
@@ -7172,15 +7174,14 @@ impl Dictionary {
             .map(|_| NBestBucket::default())
             .collect();
 
-        for start in reading
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain(std::iter::once(reading.len()))
-        {
-            if start == reading.len() || (start > 0 && lattice[start].states.is_empty()) {
+        for (start, character) in reading.char_indices() {
+            // Tokens consume at least one byte, so the predecessor bucket
+            // is immutable throughout this step.
+            let (past, future) = lattice.split_at_mut(start + 1);
+            let predecessors = &past[start].states;
+            if start > 0 && predecessors.is_empty() {
                 continue;
             }
-            let predecessors = lattice[start].states.clone();
             let suffix = &reading[start..];
 
             self.for_each_prefix_guarding_numeric_starts(
@@ -7190,8 +7191,8 @@ impl Dictionary {
                 |relative_end, entry| {
                     insert_connected_word(
                         &mut arena,
-                        &mut lattice[start + relative_end],
-                        &predecessors,
+                        &mut future[relative_end - 1],
+                        predecessors,
                         connection,
                         start,
                         &suffix[..relative_end],
@@ -7211,8 +7212,8 @@ impl Dictionary {
                 );
                 insert_connected_word(
                     &mut arena,
-                    &mut lattice[synthetic.end],
-                    &predecessors,
+                    &mut future[synthetic.end - start - 1],
+                    predecessors,
                     connection,
                     start,
                     &reading[start..synthetic.end],
@@ -7224,13 +7225,17 @@ impl Dictionary {
                 );
             }
 
-            insert_connected_unknown(
-                reading,
-                start,
-                &predecessors,
+            let literal = &suffix[..character.len_utf8()];
+            insert_connected_word(
                 &mut arena,
-                &mut lattice,
+                &mut future[literal.len() - 1],
+                predecessors,
                 connection,
+                start,
+                literal,
+                literal,
+                (UNKNOWN_POS_ID, UNKNOWN_POS_ID),
+                UNKNOWN_COST,
                 surface_prefix,
                 limit,
             );
@@ -7571,6 +7576,19 @@ struct NBestBucket {
     states: Vec<usize>,
     worst_position: usize,
     worst_total_cost: Option<i32>,
+    // Upper bound on the worst cost for the last full right-ID group.
+    // Costs only decrease until a different group evicts one of its nodes.
+    full_group: Option<(u16, i32)>,
+}
+
+impl NBestBucket {
+    #[inline]
+    fn rejects(&self, right_id: u16, cost: i32, limit: usize) -> bool {
+        self.full_group
+            .is_some_and(|(id, ceiling)| id == right_id && cost >= ceiling)
+            || (self.states.len() >= limit.saturating_mul(N_BEST_BEAM_FACTOR)
+                && self.worst_total_cost.is_some_and(|worst| cost >= worst))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7589,71 +7607,6 @@ impl NodeIndex {
 
 const _: () = assert!(std::mem::size_of::<LatticeNode<'static>>() <= 64);
 const _: () = assert!(std::mem::size_of::<NBestNode<'static>>() <= 64);
-
-#[allow(clippy::too_many_arguments)]
-fn insert_connected_unknown<'a>(
-    reading: &'a str,
-    start: usize,
-    predecessors: &[usize],
-    arena: &mut Vec<NBestNode<'a>>,
-    lattice: &mut [NBestBucket],
-    connection: ConnectionMatrix,
-    surface_prefix: Option<&str>,
-    limit: usize,
-) {
-    let Some(character) = reading[start..].chars().next() else {
-        return;
-    };
-    let end = start + character.len_utf8();
-    let literal = &reading[start..end];
-    if start == 0 {
-        let total_cost = connection
-            .cost(BOS_EOS_POS_ID, UNKNOWN_POS_ID)
-            .saturating_add(UNKNOWN_COST);
-        insert_n_best_node(
-            arena,
-            &mut lattice[end],
-            NBestNode {
-                start,
-                predecessor: None,
-                reading: literal,
-                surface: literal,
-                segment_cost: UNKNOWN_COST,
-                right_id: UNKNOWN_POS_ID,
-                total_cost,
-                matched_prefix_bytes: 0,
-            },
-            surface_prefix,
-            limit,
-        );
-        return;
-    }
-
-    let mut connection_cache = ConnectionCostCache::new(UNKNOWN_POS_ID);
-    for &predecessor in predecessors {
-        let previous = &arena[predecessor];
-        let total_cost = previous
-            .total_cost
-            .saturating_add(connection_cache.cost(connection, previous.right_id))
-            .saturating_add(UNKNOWN_COST);
-        insert_n_best_node(
-            arena,
-            &mut lattice[end],
-            NBestNode {
-                start,
-                predecessor: Some(NodeIndex::new(predecessor)),
-                reading: literal,
-                surface: literal,
-                segment_cost: UNKNOWN_COST,
-                right_id: UNKNOWN_POS_ID,
-                total_cost,
-                matched_prefix_bytes: previous.matched_prefix_bytes,
-            },
-            surface_prefix,
-            limit,
-        );
-    }
-}
 
 fn insert_heuristic_unknown<'a>(
     reading: &'a str,
@@ -7771,12 +7724,11 @@ fn insert_connected_word<'a>(
         return;
     }
 
-    let mut connection_cache = ConnectionCostCache::new(left_id);
     for &predecessor in predecessors {
         let previous = &arena[predecessor];
         let total_cost = previous
             .total_cost
-            .saturating_add(connection_cache.cost(connection, previous.right_id))
+            .saturating_add(connection.cost(previous.right_id, left_id))
             .saturating_add(word_cost);
         insert_n_best_node(
             arena,
@@ -7797,7 +7749,21 @@ fn insert_connected_word<'a>(
     }
 }
 
+#[inline]
 fn insert_n_best_node<'a>(
+    arena: &mut Vec<NBestNode<'a>>,
+    bucket: &mut NBestBucket,
+    candidate: NBestNode<'a>,
+    surface_prefix: Option<&str>,
+    limit_per_state: usize,
+) {
+    if bucket.rejects(candidate.right_id, candidate.total_cost, limit_per_state) {
+        return;
+    }
+    insert_competitive_node(arena, bucket, candidate, surface_prefix, limit_per_state);
+}
+
+fn insert_competitive_node<'a>(
     arena: &mut Vec<NBestNode<'a>>,
     bucket: &mut NBestBucket,
     mut candidate: NBestNode<'a>,
@@ -7816,14 +7782,6 @@ fn insert_n_best_node<'a>(
     // replacement can therefore reuse its arena slot without invalidating a
     // path which has already captured that index.
     let beam_size = limit_per_state.saturating_mul(N_BEST_BEAM_FACTOR);
-    if bucket.states.len() >= beam_size
-        && bucket
-            .worst_total_cost
-            .is_some_and(|worst_cost| candidate.total_cost >= worst_cost)
-    {
-        return;
-    }
-
     let mut same_state_count = 0;
     let mut worst_same_state = None;
     for (position, &existing_index) in bucket.states.iter().enumerate() {
@@ -7854,13 +7812,9 @@ fn insert_n_best_node<'a>(
 
     if same_state_count < limit_per_state {
         if bucket.states.len() >= beam_size {
-            let Some(worst_cost) = bucket.worst_total_cost else {
-                return;
-            };
-            if candidate.total_cost >= worst_cost {
-                return;
-            }
+            // The entry check already ruled out ties and worse costs.
             let worst_index = bucket.states[bucket.worst_position];
+            bucket.full_group = None;
             arena[worst_index] = candidate;
             refresh_worst_n_best_cost(arena, bucket);
             return;
@@ -7884,6 +7838,7 @@ fn insert_n_best_node<'a>(
     let Some((worst_position, worst_cost)) = worst_same_state else {
         return;
     };
+    bucket.full_group = Some((candidate.right_id, worst_cost));
     if candidate.total_cost < worst_cost {
         let worst_index = bucket.states[worst_position];
         let replaced_worst = bucket.worst_total_cost == Some(arena[worst_index].total_cost);
@@ -8037,130 +7992,6 @@ fn insert_lattice_node<'a>(nodes: &mut Vec<LatticeNode<'a>>, candidate: LatticeN
         return;
     }
     nodes.push(candidate);
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ConnectionMatrix {
-    bytes: &'static [u8],
-    size: usize,
-    offsets_start: usize,
-    modes_start: usize,
-    entries_start: usize,
-}
-
-struct ConnectionCostCache {
-    left_id: u16,
-    right_ids: [u16; 16],
-    costs: [i32; 16],
-}
-
-impl ConnectionCostCache {
-    fn new(left_id: u16) -> Self {
-        Self {
-            left_id,
-            right_ids: [u16::MAX; 16],
-            costs: [0; 16],
-        }
-    }
-
-    fn cost(&mut self, connection: ConnectionMatrix, right_id: u16) -> i32 {
-        let slot = usize::from(right_id) & (self.right_ids.len() - 1);
-        if self.right_ids[slot] != right_id {
-            self.right_ids[slot] = right_id;
-            self.costs[slot] = connection.cost(right_id, self.left_id);
-        }
-        self.costs[slot]
-    }
-}
-
-impl ConnectionMatrix {
-    fn bundled() -> Self {
-        let bytes = include_bytes!("../data/mozc-connection.bin").as_slice();
-        assert_eq!(&bytes[..4], b"UCN2", "connection matrix magic");
-        let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
-        let offsets_start = 8;
-        let modes_start = offsets_start + (size + 1) * 4;
-        let entries_start = modes_start + size * 2;
-        Self {
-            bytes,
-            size,
-            offsets_start,
-            modes_start,
-            entries_start,
-        }
-    }
-
-    // Every engine reads the same immutable bundled matrix. Consecutive
-    // keystrokes revisit most of the same POS pairs. Keep a bounded,
-    // thread-local direct-mapped cache containing no user text.
-    fn cost(self, right_id: u16, left_id: u16) -> i32 {
-        use std::cell::Cell;
-        const SLOTS: usize = 4096;
-        thread_local! {
-            static COSTS: [Cell<Option<(u16, u16, u16)>>; SLOTS] = const {
-                [const { Cell::new(None) }; SLOTS]
-            };
-        }
-        let slot = (usize::from(right_id) * 257 + usize::from(left_id)) & (SLOTS - 1);
-        COSTS.with(|costs| {
-            if let Some((right, left, value)) = costs[slot].get()
-                && right == right_id
-                && left == left_id
-            {
-                return i32::from(value);
-            }
-            let cost = self.lookup_cost(right_id, left_id);
-            if let Ok(value) = u16::try_from(cost) {
-                costs[slot].set(Some((right_id, left_id, value)));
-            }
-            cost
-        })
-    }
-
-    fn lookup_cost(self, right_id: u16, left_id: u16) -> i32 {
-        let right = usize::from(right_id);
-        let left = usize::from(left_id);
-        if right >= self.size || left >= self.size {
-            return INVALID_CONNECTION_COST;
-        }
-
-        let mut low = self.offset(right);
-        let mut high = self.offset(right + 1);
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let entry_offset = self.entries_start + middle * 4;
-            let entry_left = usize::from(u16::from_le_bytes([
-                self.bytes[entry_offset],
-                self.bytes[entry_offset + 1],
-            ]));
-            match entry_left.cmp(&left) {
-                std::cmp::Ordering::Less => low = middle + 1,
-                std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => {
-                    return i32::from(u16::from_le_bytes([
-                        self.bytes[entry_offset + 2],
-                        self.bytes[entry_offset + 3],
-                    ]));
-                }
-            }
-        }
-
-        let mode_offset = self.modes_start + right * 2;
-        i32::from(u16::from_le_bytes([
-            self.bytes[mode_offset],
-            self.bytes[mode_offset + 1],
-        ]))
-    }
-
-    fn offset(self, row: usize) -> usize {
-        let offset = self.offsets_start + row * 4;
-        u32::from_le_bytes([
-            self.bytes[offset],
-            self.bytes[offset + 1],
-            self.bytes[offset + 2],
-            self.bytes[offset + 3],
-        ]) as usize
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9507,15 +9338,15 @@ fn push_katakana_entries<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ARABIC_NUMBER_POS_ID, Candidate, CandidateRanker, ConnectionCostCache, ConnectionMatrix,
-        Conversion, DOCUMENT_INVALID_PARTICLE_BOUNDARY_PENALTY, Dictionary, DictionaryEntry,
-        DictionaryLayer, MOZC_PERSONAL_GIVEN_NAME_POS_ID, MOZC_PERSONAL_SURNAME_POS_ID,
-        MOZC_REGION_POS_IDS, MOZC_VERBAL_NOUN_POS_ID, NBestBucket, NBestNode,
-        NUMERIC_START_PROTECTED, Segment, SyntheticEntry, UNKNOWN_POS_ID,
-        document_context_ends_with_honorific_prefix, document_region_suffix_promotion,
-        guarded_cost, insert_n_best_node, invalid_right_particle_boundary_penalty,
-        numeric_interior_dictionary_penalty, numeric_start_states,
-        orthographic_long_vowel_variants, synthetic_entries_by_start, trailing_numeric_surface,
+        ARABIC_NUMBER_POS_ID, Candidate, CandidateRanker, Conversion,
+        DOCUMENT_INVALID_PARTICLE_BOUNDARY_PENALTY, Dictionary, DictionaryEntry, DictionaryLayer,
+        MOZC_PERSONAL_GIVEN_NAME_POS_ID, MOZC_PERSONAL_SURNAME_POS_ID, MOZC_REGION_POS_IDS,
+        MOZC_VERBAL_NOUN_POS_ID, NBestBucket, NBestNode, NUMERIC_START_PROTECTED, Segment,
+        SyntheticEntry, UNKNOWN_POS_ID, document_context_ends_with_honorific_prefix,
+        document_region_suffix_promotion, guarded_cost, insert_n_best_node,
+        invalid_right_particle_boundary_penalty, numeric_interior_dictionary_penalty,
+        numeric_start_states, orthographic_long_vowel_variants, synthetic_entries_by_start,
+        trailing_numeric_surface,
     };
 
     #[test]
@@ -9631,31 +9462,47 @@ mod tests {
     }
 
     #[test]
-    fn repeated_connection_costs_match_the_matrix_even_on_slot_collisions() {
-        let matrix = ConnectionMatrix::bundled();
-        for (right, left) in [
-            (0, 257),
-            (1, 0),
-            (0, 257),
-            (0, 257),
-            (u16::MAX, 1),
-            (1, u16::MAX),
+    fn full_group_bound_preserves_ties_and_better_duplicates() {
+        let mut arena = Vec::new();
+        let mut bucket = NBestBucket::default();
+        for (right_id, total_cost, surface) in [
+            (1, 10, "first"),
+            (1, 20, "second"),
+            (1, 20, "tie"),
+            (1, 21, "worse"),
+            (1, 5, "second"),
+            (2, 30, "other"),
+            (1, 12, "stale bound"),
+            (1, 8, "better"),
         ] {
-            assert_eq!(matrix.cost(right, left), matrix.lookup_cost(right, left));
-        }
-    }
-
-    #[test]
-    fn connection_cost_cache_handles_direct_map_collisions() {
-        let connection = ConnectionMatrix::bundled();
-        let mut cache = ConnectionCostCache::new(100);
-
-        for right_id in [0, 16, 0] {
-            assert_eq!(
-                cache.cost(connection, right_id),
-                connection.cost(right_id, 100)
+            insert_n_best_node(
+                &mut arena,
+                &mut bucket,
+                NBestNode {
+                    start: 0,
+                    predecessor: None,
+                    reading: "a",
+                    surface,
+                    segment_cost: total_cost,
+                    right_id,
+                    matched_prefix_bytes: 0,
+                    total_cost,
+                },
+                None,
+                2,
             );
+            if surface == "tie" {
+                assert!(bucket.rejects(1, 20, 2));
+                assert!(!bucket.rejects(2, 20, 2));
+                assert_eq!(arena[1].surface, "second");
+            }
         }
+        let kept: Vec<_> = bucket
+            .states
+            .iter()
+            .map(|&i| (arena[i].surface, arena[i].total_cost))
+            .collect();
+        assert_eq!(kept, [("better", 8), ("second", 5), ("other", 30)]);
     }
 
     #[test]

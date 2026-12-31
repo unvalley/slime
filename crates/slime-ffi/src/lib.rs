@@ -365,15 +365,43 @@ struct PreparedModel {
 
 #[cfg(feature = "neural")]
 impl PreparedModel {
+    fn prepare(path: &Path) -> Option<Self> {
+        // Parse the GGUF directory without starting Metal. Full tensor
+        // validation happens when scoring first needs the weights.
+        #[cfg(target_os = "macos")]
+        {
+            slime_neural::Rescorer::has_model_metadata(path).then(|| Self {
+                active: None,
+                last_use: std::time::Instant::now(),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let rescorer =
+                slime_neural::Rescorer::load_bounded(path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024)
+                    .ok()?;
+            Some(Self {
+                active: Some(NeuralService { rescorer }),
+            })
+        }
+    }
+
     fn acquire(&mut self) -> Option<&NeuralService> {
         if self.active.is_none() {
             let path = NEURAL_MODEL_PATH.get()?;
             let rescorer =
                 slime_neural::Rescorer::load_bounded(path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024);
-            NEURAL_LOAD_FAILED.store(rescorer.is_err(), Ordering::Release);
-            self.active = Some(NeuralService {
-                rescorer: rescorer.ok()?,
-            });
+            let Ok(rescorer) = rescorer else {
+                NEURAL_LOAD_FAILED.store(true, Ordering::Release);
+                return None;
+            };
+            // Only now has llama.cpp installed Metal's process destructors.
+            if !register_neural_exit_handler() {
+                NEURAL_LOAD_FAILED.store(true, Ordering::Release);
+                return None;
+            }
+            self.active = Some(NeuralService { rescorer });
+            NEURAL_LOAD_FAILED.store(false, Ordering::Release);
             #[cfg(target_os = "macos")]
             MODEL_ACTIVITY.notify_one();
         }
@@ -768,15 +796,7 @@ fn load_neural_service(model_path: &Path) {
                 .name("slime-live-loader".into())
                 .spawn_scoped(scope, load)
         });
-        // On macOS the full Metal mapping is needed only for scoring.
-        // Validate the same model layout without faulting all weights in
-        // while the user is still composing their first word.
-        #[cfg(target_os = "macos")]
-        let prepared = slime_neural::Rescorer::validate_layout(model_path).map(|()| None);
-        #[cfg(not(target_os = "macos"))]
-        let prepared =
-            slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024)
-                .map(|rescorer| Some(NeuralService { rescorer }));
+        let prepared = PreparedModel::prepare(model_path);
         let model = match reader {
             Some(Ok(worker)) => worker.join().ok().flatten(),
             Some(Err(_)) => load(),
@@ -784,19 +804,14 @@ fn load_neural_service(model_path: &Path) {
         };
         (prepared, model)
     });
-    let Ok(active) = prepared else {
+    let Some(service) = prepared else {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
     };
     if let Some(model) = sentence_model {
         let _ = SENTENCE_MODEL.set(model);
     }
-    let service = PreparedModel {
-        active,
-        #[cfg(target_os = "macos")]
-        last_use: std::time::Instant::now(),
-    };
-    if !register_neural_exit_handler() {
+    if service.active.is_some() && !register_neural_exit_handler() {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
     }
@@ -3065,18 +3080,31 @@ mod tests {
         assert_eq!(status, STATUS_OK);
         wait_for_neural_model();
         #[cfg(target_os = "macos")]
-        assert!(
+        let weights_loaded = || {
             super::NEURAL_SERVICE
                 .get()
-                .unwrap()
+                .expect("service initialized")
                 .lock()
-                .unwrap()
+                .expect("service lock")
                 .as_ref()
-                .unwrap()
+                .expect("prepared model")
                 .active
-                .is_none()
-        );
+                .is_some()
+        };
+        #[cfg(target_os = "macos")]
+        assert!(!weights_loaded());
         verify_confident_long_neural_conversion(&model);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(weights_loaded());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while weights_loaded() {
+                assert!(std::time::Instant::now() < deadline, "idle model retained");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            verify_confident_long_neural_conversion(&model);
+            assert!(weights_loaded());
+        }
         verify_neural_learning_strength(&model);
         verify_generative_consensus(&model);
         verify_whole_result_generative_consensus(&model);

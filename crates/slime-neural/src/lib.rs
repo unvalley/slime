@@ -131,7 +131,15 @@ impl Rescorer {
         if max_parallel_candidates == 0 || kv_cells == 0 {
             return Err("neural runtime bounds must be positive".to_owned());
         }
-        let (model, backend) = Self::open_model(model_path, false)?;
+        send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
+        let backend = LlamaBackend::init()
+            .map_err(|error| format!("failed to initialize llama backend: {error}"))?;
+        let mut model_params = LlamaModelParams::default();
+        if std::env::var_os("SLIME_NEURAL_CPU").is_some() {
+            model_params = model_params.with_n_gpu_layers(0);
+        }
+        let model = LlamaModel::load_from_file(&backend, model_path, &model_params)
+            .map_err(|error| format!("failed to load model {}: {error}", model_path.display()))?;
         Ok(Self {
             model,
             backend,
@@ -140,35 +148,16 @@ impl Rescorer {
         })
     }
 
-    /// Check GGUF metadata, vocabulary and tensor layout without allocating
-    /// weights. The temporary model cannot escape to a scoring entry point.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the backend or model layout cannot be loaded.
+    /// Parse the GGUF directory without initializing Metal. Only a real
+    /// scoring request needs to allocate a backend or load tensor data.
     #[cfg(target_os = "macos")]
-    pub fn validate_layout(model_path: &Path) -> Result<(), String> {
-        Self::open_model(model_path, true).map(drop)
-    }
-
-    fn open_model(
-        model_path: &Path,
-        layout_only: bool,
-    ) -> Result<(LlamaModel, LlamaBackend), String> {
-        send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
-        let backend = LlamaBackend::init()
-            .map_err(|error| format!("failed to initialize llama backend: {error}"))?;
-        let mut model_params = LlamaModelParams::default();
-        if std::env::var_os("SLIME_NEURAL_CPU").is_some() {
-            model_params = model_params.with_n_gpu_layers(0);
-        }
-        if layout_only {
-            model_params = model_params.with_no_alloc(true);
-        }
-        let model = LlamaModel::load_from_file(&backend, model_path, &model_params)
-            .map_err(|error| format!("failed to load model {}: {error}", model_path.display()))?;
-        // Tuple fields are dropped in order, keeping the backend alive.
-        Ok((model, backend))
+    #[must_use]
+    pub fn has_model_metadata(model_path: &Path) -> bool {
+        llama_cpp_2::gguf::GgufContext::from_file(model_path).is_some_and(|header| {
+            header.n_tensors() > 0
+                && header.find_key("general.architecture") >= 0
+                && header.find_key("tokenizer.ggml.tokens") >= 0
+        })
     }
 
     /// Scores every request. One llama context is created for the whole run.

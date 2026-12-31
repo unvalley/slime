@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use compact_str::CompactString;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
+use slime_converter::DictionaryText;
 use slime_converter::{Dictionary, DictionaryLayer};
 
 use crate::domain_dictionaries::{MAX_DOMAIN_WORD_COST, MIN_DOMAIN_WORD_COST, supplemental_entry};
@@ -306,8 +306,8 @@ struct DictionaryPack {
 
 #[derive(Clone, Debug)]
 struct PackEntry {
-    reading: CompactString,
-    surface: CompactString,
+    reading: DictionaryText,
+    surface: DictionaryText,
     word_cost: i32,
 }
 

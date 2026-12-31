@@ -270,7 +270,7 @@ impl Dictionary {
             let Some(rest) = e.reading.strip_prefix(reading) else {
                 continue;
             };
-            if !menu.iter().any(|s| s == e.surface) {
+            if !menu.iter().any(|s| e.surface == s) {
                 continue;
             }
             found = true;

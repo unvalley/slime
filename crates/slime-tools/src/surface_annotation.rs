@@ -1,4 +1,4 @@
-use compact_str::CompactString;
+use slime_converter::DictionaryText;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -17,7 +17,7 @@ pub struct SurfaceReadingIndex {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RankedSurfaceEntry {
-    reading: CompactString,
+    reading: DictionaryText,
     left_id: u16,
     right_id: u16,
     word_cost: i32,
@@ -29,7 +29,7 @@ struct RankedSurfaceEntry {
 /// prevents a valid dictionary entry from being used across a word boundary,
 /// such as reading `曲が` as the stem of `曲がる` in `曲が多い`.
 pub struct SurfaceViterbiIndex {
-    entries: HashMap<CompactString, RankedSurface>,
+    entries: HashMap<DictionaryText, RankedSurface>,
     connection: ConnectionMatrix,
 }
 
@@ -195,7 +195,7 @@ impl SurfaceViterbiIndex {
                 dictionary_path.display()
             )
         })?;
-        let mut entries = HashMap::<CompactString, RankedSurface>::new();
+        let mut entries = HashMap::<DictionaryText, RankedSurface>::new();
         for (line_index, line) in content.lines().enumerate() {
             let mut columns = line.split('\t');
             let (Some(reading), Some(surface), Some(left_id), Some(right_id), Some(word_cost)) = (
@@ -476,7 +476,7 @@ impl SurfaceViterbiIndex {
     }
 }
 
-fn compact_ranked_entries(entries: &mut HashMap<CompactString, RankedSurface>) {
+fn compact_ranked_entries(entries: &mut HashMap<DictionaryText, RankedSurface>) {
     for ranked_surface in entries.values_mut() {
         let surface_entries = &mut ranked_surface.entries;
         ranked_surface.unambiguous = surface_entries

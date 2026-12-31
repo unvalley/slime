@@ -1,11 +1,11 @@
 //! Bounded full-reading search for long live compositions. Keep incoming
 //! dictionary edges, not a separate K-best list for every POS. Viterbi costs
 //! are lower bounds for a backward search from the end of the sentence.
+use super::TextArena;
 use super::{
     BOS_EOS_POS_ID, ConnectionMatrix, Dictionary, EntryView, NUMERIC_START_PROTECTED, UNKNOWN_COST,
     UNKNOWN_POS_ID, guarded_cost, numeric_start_states, synthetic_entries_by_start,
 };
-use bumpalo::Bump;
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
@@ -135,7 +135,7 @@ impl Dictionary {
             return Vec::new();
         }
         let matrix = ConnectionMatrix::bundled();
-        let arena = Bump::new();
+        let arena = TextArena::default();
         let synth =
             synthetic_entries_by_start(self, reading, &arena, self.katakana_run_character_cost);
         let mut numeric = numeric_start_states(reading, &synth);
@@ -205,7 +205,7 @@ fn enumerate(cols: &[Column<'_>], matrix: ConnectionMatrix, limit: usize) -> Vec
     let best = cols[last].cost(BOS_EOS_POS_ID, matrix);
     // Heap entries borrow both pieces of the suffix. Most entries never
     // reach the front, so join them only when expanding the winning edge.
-    let arena = Bump::new();
+    let arena = TextArena::default();
     heap.push(Reverse((best, last, BOS_EOS_POS_ID, 0_i32, "", "")));
     for _ in 0..4096 {
         let Some(Reverse((bound, pos, next, cost, word, tail))) = heap.pop() else {
@@ -214,11 +214,7 @@ fn enumerate(cols: &[Column<'_>], matrix: ConnectionMatrix, limit: usize) -> Vec
         let suffix = if tail.is_empty() {
             word
         } else {
-            let mut text =
-                bumpalo::collections::String::with_capacity_in(word.len() + tail.len(), &arena);
-            text.push_str(word);
-            text.push_str(tail);
-            text.into_bump_str()
+            arena.join(word, tail)
         };
         if pos == 0 {
             if result.iter().all(|(_, s)| s != suffix) {

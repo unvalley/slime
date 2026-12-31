@@ -15,9 +15,11 @@ mod symbol_candidates;
 
 pub use ranking::{CandidateRanker, CostOnlyRanker, DocumentContextRanker};
 
-use bumpalo::{Bump, collections::String as BumpString};
+mod text_arena;
 use compact::CompactDictionary;
-use compact_str::CompactString;
+use text_arena::TextArena;
+mod dictionary_text;
+pub use dictionary_text::DictionaryText;
 use pronunciation::{
     MAX_ADDED_CONVERSIONS as LONG_VOWEL_MAX_ADDED_CONVERSIONS,
     PATHS_PER_VARIANT as LONG_VOWEL_PATHS_PER_VARIANT, orthographic_long_vowel_variants,
@@ -32,8 +34,8 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DictionaryEntry {
-    pub reading: CompactString,
-    pub surface: CompactString,
+    pub reading: DictionaryText,
+    pub surface: DictionaryText,
     pub left_id: u16,
     pub right_id: u16,
     pub word_cost: i32,
@@ -66,8 +68,8 @@ fn completion_priority(entry: &DictionaryEntry) -> (bool, i32, usize, &str) {
 impl DictionaryEntry {
     #[must_use]
     pub fn new(
-        reading: impl Into<CompactString>,
-        surface: impl Into<CompactString>,
+        reading: impl Into<DictionaryText>,
+        surface: impl Into<DictionaryText>,
         word_cost: i32,
     ) -> Self {
         Self {
@@ -81,8 +83,8 @@ impl DictionaryEntry {
 
     #[must_use]
     pub fn with_pos(
-        reading: impl Into<CompactString>,
-        surface: impl Into<CompactString>,
+        reading: impl Into<DictionaryText>,
+        surface: impl Into<DictionaryText>,
         left_id: u16,
         right_id: u16,
         word_cost: i32,
@@ -119,18 +121,18 @@ pub struct Conversion {
 
 #[derive(Clone, Debug)]
 pub struct DictionaryLayer {
-    id: CompactString,
-    name: CompactString,
+    id: DictionaryText,
+    name: DictionaryText,
     entries: Arc<[DictionaryEntry]>,
-    word_prefixes: Arc<HashSet<CompactString>>,
+    word_prefixes: Arc<HashSet<DictionaryText>>,
     max_reading_bytes: usize,
 }
 
 impl DictionaryLayer {
     #[must_use]
     pub fn new(
-        id: impl Into<CompactString>,
-        name: impl Into<CompactString>,
+        id: impl Into<DictionaryText>,
+        name: impl Into<DictionaryText>,
         mut entries: Vec<DictionaryEntry>,
     ) -> Self {
         sort_entries(&mut entries);
@@ -139,7 +141,7 @@ impl DictionaryLayer {
             .flat_map(|entry| {
                 completion::word_prefixes(&entry.reading, &entry.surface, entry.word_cost)
             })
-            .map(CompactString::from)
+            .map(DictionaryText::from)
             .collect();
         let max_reading_bytes = entries
             .iter()
@@ -225,14 +227,14 @@ struct DocumentContextualCost<'a> {
 
 #[derive(Debug)]
 struct MultiSegmentRightPhraseCacheEntry<'a> {
-    reading: CompactString,
-    prefix_surface: CompactString,
+    reading: DictionaryText,
+    prefix_surface: DictionaryText,
     promotions: Vec<(&'a str, i32)>,
 }
 
 #[derive(Debug)]
 struct MultiSegmentRightGrammarCacheEntry<'a> {
-    reading: CompactString,
+    reading: DictionaryText,
     costs: Vec<DocumentContextualCost<'a>>,
     unique_surface: Option<&'a str>,
     protects_strong_kana_surface: bool,
@@ -2137,7 +2139,7 @@ fn trailing_integer(text: &str) -> Option<u32> {
     (!matches!(prefix.chars().next_back(), Some('.' | '．' | '-' | '−'))).then_some(value)
 }
 
-fn trailing_numeric_surface(text: &str) -> Option<CompactString> {
+fn trailing_numeric_surface(text: &str) -> Option<String> {
     if let Some((prefix, value)) = split_trailing_decimal(text) {
         let valid = if matches!(prefix.chars().next_back(), Some('.' | '．')) {
             prefix
@@ -2157,7 +2159,7 @@ fn trailing_numeric_surface(text: &str) -> Option<CompactString> {
         .take_while(|(_, character)| is_japanese_numeric_character(*character))
         .last()
         .map(|(index, _)| index)?;
-    Some(CompactString::from(&text[start..]))
+    Some(String::from(&text[start..]))
 }
 
 fn is_japanese_numeric_character(character: char) -> bool {
@@ -2182,15 +2184,15 @@ fn is_japanese_numeric_character(character: char) -> bool {
     )
 }
 
-fn japanese_number_surface(value: u32) -> Option<CompactString> {
+fn japanese_number_surface(value: u32) -> Option<String> {
     if value > 9_999 {
         return None;
     }
     if value == 0 {
-        return Some(CompactString::from("〇"));
+        return Some(String::from("〇"));
     }
 
-    let mut surface = CompactString::new("");
+    let mut surface = String::new();
     let mut remainder = value;
     for (unit_value, unit_surface) in [(1_000, '千'), (100, '百'), (10, '十')] {
         let digit = remainder / unit_value;
@@ -2813,7 +2815,7 @@ impl Dictionary {
             {
                 continue;
             }
-            let mut full = CompactString::from(reading);
+            let mut full = String::from(reading);
             full.extend(rest.chars().map(|c| {
                 if c == 'ー' {
                     c
@@ -4751,7 +4753,7 @@ impl Dictionary {
                 .find(|path| path.surface == surface);
         }
         let connection = ConnectionMatrix::bundled();
-        let synthetic_arena = Bump::new();
+        let synthetic_arena = TextArena::default();
         let synthetic = synthetic_entries_by_start(
             self,
             reading,
@@ -5229,9 +5231,8 @@ impl Dictionary {
                     if ambiguous || surname_entry.right_id != MOZC_PERSONAL_SURNAME_POS_ID {
                         return;
                     }
-                    let mut full_reading = CompactString::with_capacity(
-                        surname_reading.len().saturating_add(reading.len()),
-                    );
+                    let mut full_reading =
+                        String::with_capacity(surname_reading.len().saturating_add(reading.len()));
                     full_reading.push_str(surname_reading);
                     full_reading.push_str(reading);
                     compact.for_each_exact(&full_reading, |full_name| {
@@ -6781,7 +6782,7 @@ impl Dictionary {
         if reading.is_empty() {
             return Vec::new();
         }
-        let arena = Bump::new();
+        let arena = TextArena::default();
         let mut entries = Vec::new();
         push_digit_run_entry(reading, 0, &mut entries);
         push_number_entries(reading, 0, &arena, &mut entries);
@@ -7058,7 +7059,7 @@ impl Dictionary {
         }
 
         let connection = ConnectionMatrix::bundled();
-        let synthetic_arena = Bump::new();
+        let synthetic_arena = TextArena::default();
         let synthetic_by_start = synthetic_entries_by_start(
             self,
             reading,
@@ -7161,7 +7162,7 @@ impl Dictionary {
         limit: usize,
     ) -> Vec<Conversion> {
         let connection = ConnectionMatrix::bundled();
-        let synthetic_arena = Bump::new();
+        let synthetic_arena = TextArena::default();
         let synthetic_by_start = synthetic_entries_by_start(
             self,
             reading,
@@ -8449,10 +8450,18 @@ fn protect_period(
 fn synthetic_entries_by_start<'a>(
     dictionary: &Dictionary,
     reading: &'a str,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     katakana_character_cost: i32,
 ) -> Vec<Vec<SyntheticEntry<'a>>> {
     let mut by_start: Vec<Vec<SyntheticEntry>> = (0..=reading.len()).map(|_| Vec::new()).collect();
+    // Hiragana and their katakana counterparts have the same UTF-8 width.
+    // Every overlapping run can borrow a slice of a single transliteration.
+    let mut katakana = String::with_capacity(reading.len());
+    katakana.extend(reading.chars().map(|c| match c {
+        'ぁ'..='ゖ' => char::from_u32(u32::from(c) + 0x60).expect("valid katakana scalar"),
+        other => other,
+    }));
+    let katakana = arena.alloc_str(&katakana);
     let has_measurement_reading = reading.contains("めーとる");
     for (start, _) in reading.char_indices() {
         let numeric_prefixes = parse_kana_number_prefixes(&reading[start..]);
@@ -8499,7 +8508,7 @@ fn synthetic_entries_by_start<'a>(
         push_katakana_entries(
             reading,
             start,
-            arena,
+            katakana,
             katakana_character_cost,
             &mut by_start[start],
         );
@@ -8520,7 +8529,7 @@ fn push_numbered_measurement_entries<'a>(
     reading: &'a str,
     start: usize,
     numeric_prefixes: &[(usize, u64)],
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     let connection = ConnectionMatrix::bundled();
@@ -8552,13 +8561,9 @@ fn push_numbered_measurement_entries<'a>(
                         cost.saturating_add(NUMBER_VARIANT_STEP),
                     ),
                 ] {
-                    let mut surface =
-                        BumpString::with_capacity_in(digits.len() + unit.len(), arena);
-                    surface.push_str(digits);
-                    surface.push_str(unit);
                     out.push(SyntheticEntry {
                         end: start + numeric_length + unit_reading.len(),
-                        surface: arena.alloc_str(surface.as_str()),
+                        surface: arena.join(digits, unit),
                         left_id: ARABIC_NUMBER_POS_ID,
                         right_id: entry.right_id,
                         cost: variant_cost,
@@ -8573,7 +8578,7 @@ fn push_numbered_measurement_entries<'a>(
 fn push_native_two_person_entries<'a>(
     dictionary: &Dictionary,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     dictionary.for_each_exact("ふたり", |entry| {
@@ -8603,7 +8608,7 @@ fn push_assimilated_counter_number_entries<'a>(
     dictionary: &Dictionary,
     reading: &'a str,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     let Some((numeric, counter_reading)) = assimilated_numeric_prefix(&reading[start..]) else {
@@ -8633,13 +8638,9 @@ fn push_assimilated_counter_number_entries<'a>(
                 (numeric.ascii, cost),
                 (numeric.fullwidth, cost.saturating_add(NUMBER_VARIANT_STEP)),
             ] {
-                let mut surface =
-                    BumpString::with_capacity_in(digit.len() + entry.surface.len(), arena);
-                surface.push_str(digit);
-                surface.push_str(entry.surface);
                 out.push(SyntheticEntry {
                     end: start + prefix_length + counter_prefix.len(),
-                    surface: arena.alloc_str(surface.as_str()),
+                    surface: arena.join(digit, entry.surface),
                     left_id: ARABIC_NUMBER_POS_ID,
                     right_id: entry.right_id,
                     cost: variant_cost,
@@ -8952,7 +8953,7 @@ fn mixed_numeral(value: u64) -> Option<String> {
 fn push_number_entries<'a>(
     reading: &str,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     let prefixes = parse_kana_number_prefixes(&reading[start..]);
@@ -8962,7 +8963,7 @@ fn push_number_entries<'a>(
 fn push_number_entries_with_prefixes<'a>(
     prefixes: &[(usize, u64)],
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     for &(length, value) in prefixes {
@@ -9019,7 +9020,7 @@ fn push_number_entries_with_prefixes<'a>(
 fn push_spoken_digit_entries<'a>(
     reading: &str,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     const MAX_SPOKEN_DIGITS: usize = 16;
@@ -9084,7 +9085,7 @@ fn push_spoken_digit_entries<'a>(
 fn push_spoken_digit_surface<'a>(
     digits: &[u8],
     end: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     let mut ascii = [0_u8; 16];
@@ -9157,7 +9158,7 @@ const SPOKEN_ENGLISH_DIGITS: &[(&str, u8)] = &[
 fn push_spoken_latin_letter_entries<'a>(
     reading: &str,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     const MAX_LETTERS: usize = 8;
@@ -9188,7 +9189,7 @@ fn push_spoken_latin_letter_entries<'a>(
     }) {
         return;
     }
-    let mut surface = BumpString::with_capacity_in(MAX_LETTERS + MAX_DIGITS, arena);
+    let mut surface = String::with_capacity(MAX_LETTERS + MAX_DIGITS);
     let mut consumed = 0_usize;
     while surface.len() < MAX_LETTERS {
         let rest = &suffix[consumed..];
@@ -9276,7 +9277,7 @@ fn push_spoken_percent_width_entry<'a>(
     dictionary: &Dictionary,
     reading: &str,
     start: usize,
-    arena: &'a Bump,
+    arena: &'a TextArena,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
     const PERCENT_READING: &str = "ぱーせんと";
@@ -9304,27 +9305,21 @@ fn is_katakana_run_character(character: char) -> bool {
 fn push_katakana_entries<'a>(
     reading: &str,
     start: usize,
-    arena: &'a Bump,
+    katakana: &'a str,
     character_cost: i32,
     out: &mut Vec<SyntheticEntry<'a>>,
 ) {
-    let mut surface = BumpString::with_capacity_in(reading.len() - start, arena);
     let mut characters = 0_usize;
     for (offset, character) in reading[start..].char_indices() {
         if !is_katakana_run_character(character) || characters == KATAKANA_RUN_MAX_CHARACTERS {
             break;
         }
-        surface.push(match character {
-            'ぁ'..='ゖ' => {
-                char::from_u32(u32::from(character) + 0x60).expect("valid katakana scalar")
-            }
-            other => other,
-        });
         characters += 1;
         if characters >= 2 {
+            let end = start + offset + character.len_utf8();
             out.push(SyntheticEntry {
-                end: start + offset + character.len_utf8(),
-                surface: arena.alloc_str(surface.as_str()),
+                end,
+                surface: &katakana[start..end],
                 left_id: UNKNOWN_POS_ID,
                 right_id: UNKNOWN_POS_ID,
                 cost: katakana_run_base_cost()
@@ -12868,7 +12863,7 @@ mod tests {
     #[test]
     fn assimilated_numbers_compose_only_before_dictionary_counters() {
         let dictionary = Dictionary::bundled();
-        let arena = bumpalo::Bump::new();
+        let arena = super::TextArena::default();
         let generated = synthetic_entries_by_start(
             &dictionary,
             "しゅういっかい",
@@ -12984,7 +12979,7 @@ mod tests {
     fn numeric_guard_preserves_overlapping_dictionary_words() {
         let dictionary = Dictionary::bundled();
         let states_after_dictionary_scan = |reading: &str| {
-            let arena = bumpalo::Bump::new();
+            let arena = super::TextArena::default();
             let entries = synthetic_entries_by_start(
                 &dictionary,
                 reading,

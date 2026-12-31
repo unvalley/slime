@@ -7,8 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-bumpalo = { version = "3.20.3", features = ["collections"] }
-compact_str = "0.10.0"
 fst = "0.4"
 
 [build-dependencies]

@@ -4,7 +4,9 @@
 use super::{LiveStablePrefix, SlimeEngine, grammar, is_live_converted_character};
 
 mod ranker;
+mod storage;
 mod tail;
+use storage::Table;
 const BUCKETS: usize = 1 << 22;
 const WAYS: usize = 8;
 const TAG: u32 = 0x00ff_ffff;
@@ -28,7 +30,7 @@ const STOP: char = '。';
 
 /// Shared read-only support for the high-accuracy profile.
 pub struct SentenceModel {
-    table: Vec<u8>,
+    table: Table,
     counts: [f32; 256],
 }
 
@@ -47,6 +49,16 @@ impl SentenceModel {
     /// and the other three bytes verify a match before using the count.
     #[must_use]
     pub fn load(table: Vec<u8>) -> Option<Self> {
+        Self::from_table(Table::Owned(table))
+    }
+
+    /// Open a snapshot so model replacement cannot change active sessions.
+    #[must_use]
+    pub fn open(path: &std::path::Path) -> Option<Self> {
+        Self::from_table(Table::open(path)?)
+    }
+
+    fn from_table(table: Table) -> Option<Self> {
         let legacy = table.len() == Self::SIZE && table.starts_with(Self::MAGIC);
         let ranked = table.len() == Self::RANKED_SIZE
             && table.starts_with(b"SLIMEL02")

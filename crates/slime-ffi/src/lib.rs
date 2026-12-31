@@ -700,23 +700,29 @@ static SENTENCE_MODEL: OnceLock<slime_core::SentenceModel> = OnceLock::new();
 
 #[cfg(feature = "neural")]
 fn load_neural_service(model_path: &Path) {
-    let Ok(rescorer) =
-        slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024)
-    else {
+    // Overlap independent model reads without blocking the input thread.
+    let path = model_path.with_extension("live");
+    let load = || slime_core::SentenceModel::open(&path);
+    let (rescorer, sentence_model) = std::thread::scope(|scope| {
+        let reader = path.is_file().then(|| {
+            std::thread::Builder::new()
+                .name("slime-live-loader".into())
+                .spawn_scoped(scope, load)
+        });
+        let rescorer =
+            slime_neural::Rescorer::load_bounded(model_path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024);
+        let model = match reader {
+            Some(Ok(worker)) => worker.join().ok().flatten(),
+            Some(Err(_)) => load(),
+            None => None,
+        };
+        (rescorer, model)
+    });
+    let Ok(rescorer) = rescorer else {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
     };
-    let path = model_path.with_extension("live");
-    if std::fs::metadata(&path).is_ok_and(|m| {
-        m.is_file()
-            && [
-                slime_core::SentenceModel::SIZE as u64,
-                slime_core::SentenceModel::RANKED_SIZE as u64,
-            ]
-            .contains(&m.len())
-    }) && let Ok(bytes) = std::fs::read(&path)
-        && let Some(model) = slime_core::SentenceModel::load(bytes)
-    {
+    if let Some(model) = sentence_model {
         let _ = SENTENCE_MODEL.set(model);
     }
     let service = NeuralService { rescorer };

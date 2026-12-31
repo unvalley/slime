@@ -258,7 +258,19 @@ impl SlimeEngine {
         previous: Option<&super::LivePreview>,
         resolved: &str,
     ) -> bool {
-        let Some(suffix) = ending(resolved) else {
+        // A phonetic spelling such as トシテ can attach to the preceding
+        // loanword. Keep the connector only when its earlier kana were
+        // already visible. Do not rewrite lexical kanji such as 意図して.
+        let Some(suffix) = ending(resolved).or_else(|| {
+            ["として", "について", "にとって", "にたいして", "によって"]
+                .into_iter()
+                .find(|suffix| {
+                    resolved.ends_with(suffix)
+                        && self.live_preview.as_ref().is_some_and(|p| {
+                            p.surface.ends_with(&super::katakana_candidate(suffix))
+                        })
+                })
+        }) else {
             return false;
         };
         if matches!(suffix, "です" | "ます")

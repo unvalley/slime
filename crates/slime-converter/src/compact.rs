@@ -145,17 +145,28 @@ impl CompactDictionary {
         &self,
         prefix: &str,
         max_remaining: usize,
-        mut visit: impl FnMut(&str, CompactEntry),
+        visit: impl FnMut(&str, CompactEntry),
     ) {
-        use fst::{IntoStreamer, Streamer};
-
         // Most full sentences cannot be a dictionary prefix. A small
         // negative filter avoids constructing a range stream on each key.
         if !self.completions.contains(prefix) {
             return;
         }
+        self.visit_extensions(prefix, max_remaining, 128, visit);
+    }
+
+    // LIVE can preserve an existing word even when it would not be
+    // eligible as a proactive suggestion.
+    pub(crate) fn visit_extensions(
+        &self,
+        prefix: &str,
+        max_remaining: usize,
+        limit: usize,
+        mut visit: impl FnMut(&str, CompactEntry),
+    ) {
+        use fst::{IntoStreamer, Streamer};
         let mut stream = self.fst.range().gt(prefix.as_bytes()).into_stream();
-        for _ in 0..128 {
+        for _ in 0..limit {
             let Some((key, offset)) = stream.next() else {
                 break;
             };

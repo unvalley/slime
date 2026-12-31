@@ -93,7 +93,19 @@ impl SlimeEngine {
             .live_preview
             .as_ref()
             .map_or(self.reading.as_str(), |v| v.surface.as_str());
-        if new.starts_with(surface) {
+        if let Some(suffix) = new.strip_prefix(surface) {
+            // A bare で after an adverb can still start です or できる.
+            if let Some(prior) = held
+                && let Some(adverb) = tail.strip_suffix('で')
+                && !adverb.is_empty()
+                && suffix.strip_suffix('出') == Some(adverb)
+                && self.dictionary.is_common_completion_base(adverb, adverb)
+                && !self
+                    .user_data
+                    .has_personalization_in_reading(&self.reading, false)
+            {
+                self.held_preview = Some(prior.clone());
+            }
             return;
         }
         let offset = surface
@@ -151,12 +163,106 @@ impl SlimeEngine {
             && surface.chars().nth(1).is_some()
             && surface.contains(super::is_kanji_character)
             && super::expressions::unresolved(new);
-        if speculative || weak_noun_swap || rollback || short_gap || repeating || expression_gap {
+        if super::is_one_kana_extension(reading, &self.reading)
+            && surface.ends_with(super::is_katakana_character)
+            && !self
+                .user_data
+                .has_personalization_in_reading(&self.reading, false)
+            && let Some(extended) = self.continued_loanword(surface, new)
+        {
+            self.held_preview = Some(LiveStablePrefix {
+                reading: self.reading.clone(),
+                surface: extended,
+            });
+            return;
+        }
+        let particle_gap = self.crosses_particle(reading, surface, new, held.is_some());
+        let unstable = speculative || weak_noun_swap || rollback;
+        let gap = short_gap || repeating || expression_gap || particle_gap;
+        if unstable || gap {
             self.held_preview = Some(LiveStablePrefix {
                 reading: reading.clone(),
                 surface: surface.clone(),
             });
         }
+    }
+
+    // A two-kana homophone is weak evidence to erase a visible
+    // particle. Allow complete compounds and productive noun suffixes.
+    fn crosses_particle(&self, reading: &str, surface: &str, new: &str, was_held: bool) -> bool {
+        let Some(head) = surface.strip_suffix(super::is_likely_particle_character) else {
+            return false;
+        };
+        let particle = &surface[head.len()..];
+        if !head.ends_with(|c| super::is_kanji_character(c) || super::is_katakana_character(c))
+            || !reading.ends_with(particle)
+            || self
+                .user_data
+                .has_personalization_in_reading(&self.reading, false)
+        {
+            return false;
+        }
+        if new == self.reading {
+            return was_held || super::is_one_kana_extension(reading, &self.reading);
+        }
+        let Some(replacement) = new.strip_prefix(head) else {
+            return false;
+        };
+        if !super::is_one_kana_extension(reading, &self.reading)
+            || replacement.is_empty()
+            || replacement.chars().nth(2).is_some()
+            || !replacement.chars().all(super::is_live_converted_character)
+            || (head.ends_with(super::is_katakana_character)
+                && replacement.starts_with(super::is_katakana_character))
+        {
+            return false;
+        }
+        let suffix = &self.reading[reading.len() - particle.len()..];
+        if self.dictionary.has_lexical_suffix(suffix, replacement)
+            || (replacement.chars().all(super::is_kanji_character)
+                && self
+                    .dictionary
+                    .is_common_completion_base(suffix, replacement))
+        {
+            return false;
+        }
+        !self.dictionary.has_sentence_word_tail(&self.reading, new)
+            || (particle == "は"
+                && self.dictionary.has_exact_region_surface(&self.reading, new)
+                && !self.dictionary.common_written_tail(&self.reading, new))
+    }
+
+    // Keep the longest still viable loanword, including the last word
+    // of a compound such as テストライブラリ. Never complete untyped kana.
+    fn continued_loanword(&self, surface: &str, new: &str) -> Option<String> {
+        let stem = surface.trim_end_matches(super::is_katakana_character);
+        let kana = &surface[stem.len()..];
+        let width = 'ア'.len_utf8();
+        if kana.len() < 3 * width
+            || !new.starts_with(stem)
+            || (new.ends_with(super::is_katakana_character) && !new.ends_with('ー'))
+            || self.dictionary.common_written_tail(&self.reading, new)
+        {
+            return None;
+        }
+        for len in (3..=10.min(kana.len() / width)).rev() {
+            let start = kana.len() - len * width;
+            let part = &kana[start..];
+            let Some(at) = self.reading.len().checked_sub(part.len() + width) else {
+                continue;
+            };
+            let Some(word) = self.reading.get(at..) else {
+                continue;
+            };
+            let proposed = super::katakana_candidate(word);
+            if proposed.starts_with(part) && self.dictionary.continues_loanword(word, &proposed) {
+                return Some(super::joined_live_surface(
+                    &surface[..stem.len() + start],
+                    &proposed,
+                ));
+            }
+        }
+        None
     }
 
     // When a long literal tail reaches a sentence ending, try the
@@ -316,6 +422,49 @@ mod tests {
             engine.handle(InputEvent::Character(c));
         }
         engine
+    }
+
+    #[test]
+    fn topic_and_loanword_boundaries_survive_each_keystroke() {
+        for (reading, expected) in [
+            (
+                "いまはまだで",
+                &["今は", "今はま", "今はまだ", "今はまだで"][..],
+            ),
+            (
+                "じつけーすとして",
+                &["実ケース", "実ケースと", "実ケースとし", "実ケースとして"],
+            ),
+            ("ふぉーまっと", &["フォーマ", "フォーマッ", "フォーマット"]),
+            ("らいぶらり", &["ライブ", "ライブラ", "ライブラリ"]),
+            ("はっぴょうはここ", &["発表は", "発表はこ", "発表はここ"]),
+        ] {
+            let mut engine = compose("");
+            let skip = reading.chars().count() - expected.len();
+            for (index, c) in reading.chars().enumerate() {
+                engine.handle(InputEvent::Character(c));
+                if index >= skip {
+                    assert_eq!(
+                        engine.snapshot().preedit,
+                        expected[index - skip],
+                        "{reading}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_words_outrank_speculative_particle_boundaries() {
+        for (reading, expected) in [
+            ("よこはま", "横浜"),
+            ("きがる", "気軽"),
+            ("じぶん", "自分"),
+            ("あぷりがわ", "アプリ側"),
+            ("ばーみんがむ", "バーミンガム"),
+        ] {
+            assert_eq!(compose(reading).snapshot().preedit, expected, "{reading}");
+        }
     }
 
     #[test]

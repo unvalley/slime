@@ -2655,6 +2655,48 @@ impl Dictionary {
                 .any(|layer| layer.word_prefixes.contains(prefix))
     }
 
+    /// A common word crossing a speculative boundary should be allowed
+    /// to displace a partial reading. Keep rare names provisional.
+    #[must_use]
+    pub fn common_written_tail(&self, reading: &str, surface: &str) -> bool {
+        reading.char_indices().rev().skip(2).take(7).any(|(i, _)| {
+            let mut found = false;
+            self.for_each_exact(&reading[i..], |entry| {
+                found |= entry.word_cost <= 5500
+                    && entry.left_id != 1920
+                    && surface.ends_with(entry.surface);
+            });
+            found
+        })
+    }
+
+    /// A noun suffix or adjectival stem is stronger evidence
+    /// than the apparent case particle at the beginning of its reading.
+    #[must_use]
+    pub fn has_lexical_suffix(&self, reading: &str, surface: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |e| {
+            found |= e.surface == surface && matches!(e.left_id, 1949 | 1962 | 2393);
+        });
+        found
+    }
+
+    /// Require a phonetic match to the supplied katakana, not just a
+    /// homophone with the same reading prefix.
+    #[must_use]
+    pub fn continues_loanword(&self, reading: &str, surface: &str) -> bool {
+        let Some(dict) = self.bundled else {
+            return false;
+        };
+        let mut found = false;
+        dict.visit_extensions(reading, completion::MAX_SUFFIX, 16, |_, entry| {
+            found |= entry.surface.starts_with(surface)
+                && is_full_katakana_surface(entry.surface)
+                && entry.word_cost <= 8500;
+        });
+        found
+    }
+
     /// Can the new reading still complete a word with the visible spelling?
     /// Check short continuations in place without constructing a candidate list.
     #[must_use]

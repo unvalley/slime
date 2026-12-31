@@ -46,7 +46,7 @@ def replay(engine, cases, path):
     return converted
 
 
-def benchmark(engines, path):
+def benchmark(engines, path, passes=4, clock=time.perf_counter_ns):
     daily = ROOT / "crates/slime-tools/testdata/live_daily_romaji.json"
     cases = [line.split("\t")[1] for line in (HERE / "cases.tsv").read_text().splitlines()
              if line and not line.startswith("#")]
@@ -56,7 +56,7 @@ def benchmark(engines, path):
         writer = csv.writer(output, delimiter="\t")
         writer.writerow(["engine", "trial", "case", "offset", "microseconds"])
         # Warm up both libraries and alternate their order for every pass.
-        for trial in range(5):
+        for trial in range(passes + 1):
             for index, keys in enumerate(cases):
                 for name in list(engines)[::(-1) ** trial]:
                     engine = engines[name]
@@ -65,9 +65,9 @@ def benchmark(engines, path):
                         engine.read(engine.options(handle, True, True, False, 7))
                         for offset, key in enumerate(keys):
                             code = ord(key)
-                            start = time.perf_counter_ns()
+                            start = clock()
                             engine.read(engine.process(handle, 0, code))
-                            elapsed = (time.perf_counter_ns() - start) / 1000
+                            elapsed = (clock() - start) / 1000
                             if trial:
                                 samples[name].append(elapsed)
                                 writer.writerow([name, trial, index, offset, elapsed])
@@ -75,7 +75,8 @@ def benchmark(engines, path):
                         engine.destroy(handle)
     for name, values in samples.items():
         percentiles = statistics.quantiles(values, n=100)
-        print(name, len(values), "keys, p50/p95/p99 (μs)", *(round(percentiles[i], 1) for i in (49, 94, 98)))
+        print(name, len(values), "keys, mean/p50/p95/p99 (μs)",
+              round(statistics.fmean(values), 2), *(round(percentiles[i], 1) for i in (49, 94, 98)))
 
 
 def main():
@@ -83,7 +84,13 @@ def main():
     add_engine_options(parser)
     add_engine_options(parser, baseline=True)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--passes", type=int, default=4, help="Measured passes after warmup (positive even number)")
+    parser.add_argument("--clock", choices=("wall", "thread"), default="wall",
+                        help="Measure elapsed time or calling-thread CPU time")
     args = parser.parse_args()
+    if args.passes <= 0 or args.passes % 2:
+        parser.error("--passes must be a positive even number to balance engine order")
+    clock = time.thread_time_ns if args.clock == "thread" else time.perf_counter_ns
     args.output.mkdir(parents=True, exist_ok=True)
     engines = {}
     if args.baseline or args.baseline_bundle:
@@ -93,7 +100,8 @@ def main():
     for name, engine in engines.items():
         hits = replay(engine, cases, args.output / f"nasal-{name}.tsv")
         print(name, hits, "of", len(cases), "end in kanji", flush=True)
-    benchmark(engines, args.output / "keystrokes.tsv")
+    print("Timing clock", args.clock)
+    benchmark(engines, args.output / "keystrokes.tsv", args.passes, clock)
     if hits:
         raise SystemExit("Unexpected kanji for a short nasal input")
 

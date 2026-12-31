@@ -7,22 +7,59 @@ use std::path::Path;
 pub(super) enum Table {
     Owned(Vec<u8>),
     #[cfg(target_os = "macos")]
-    Mapped(macos::Mapping),
+    Snapshot(macos::Snapshot),
 }
 
-impl std::ops::Deref for Table {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Owned(bytes) => bytes,
-            #[cfg(target_os = "macos")]
-            Self::Mapped(map) => map,
+fn bucket_value(bucket: &[u8], tag: u32) -> u32 {
+    for &entry in bucket.as_chunks::<4>().0 {
+        let item = u32::from_le_bytes(entry);
+        if item == 0 || item & super::TAG == tag {
+            return item;
         }
     }
+    0
 }
 
+const STRIDE: usize = super::WAYS * 4;
+
 impl Table {
+    pub(super) fn lookup(&self, index: usize, tag: u32) -> u32 {
+        let offset = SentenceModel::MAGIC.len() + index * STRIDE;
+        match self {
+            Self::Owned(bytes) => bucket_value(&bytes[offset..offset + STRIDE], tag),
+            #[cfg(target_os = "macos")]
+            Self::Snapshot(snapshot) => snapshot.lookup(index, offset, tag),
+        }
+    }
+
+    pub(super) fn ranker(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => &bytes[SentenceModel::SIZE..],
+            #[cfg(target_os = "macos")]
+            Self::Snapshot(snapshot) => &snapshot.ranker,
+        }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        let header = match self {
+            Self::Owned(bytes) => {
+                if !matches!(
+                    bytes.len(),
+                    SentenceModel::SIZE | SentenceModel::RANKED_SIZE
+                ) {
+                    return false;
+                }
+                &bytes[..8]
+            }
+            #[cfg(target_os = "macos")]
+            Self::Snapshot(snapshot) => &snapshot.header[..],
+        };
+        match self.ranker() {
+            [] => header == SentenceModel::MAGIC,
+            ranker => header == b"SLIMEL02" && super::ranker::valid(ranker),
+        }
+    }
+
     pub(super) fn open(path: &Path) -> Option<Self> {
         let mut options = File::options();
         options.read(true);
@@ -38,8 +75,8 @@ impl Table {
             return None;
         }
         #[cfg(target_os = "macos")]
-        if let Some(map) = macos::Mapping::snapshot(&file, size) {
-            return Some(Self::Mapped(map));
+        if let Some(snapshot) = macos::Snapshot::new(&file, size) {
+            return Some(Self::Snapshot(snapshot));
         }
         // Preserve high-accuracy scoring on filesystems without cloning.
         let mut bytes = Vec::with_capacity(size);
@@ -50,11 +87,14 @@ impl Table {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use super::super::{TAG, WAYS};
     use super::File;
+    use super::{STRIDE, SentenceModel};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
-    use std::ptr::NonNull;
+    use std::sync::atomic::AtomicU64;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(super) struct PrivateDir(pub(super) PathBuf);
@@ -77,18 +117,20 @@ mod macos {
         }
     }
 
-    pub(in super::super) struct Mapping {
-        start: NonNull<u8>,
-        len: usize,
+    // One cache line per bucket. Every way carries the original bucket
+    // number alongside its value. A concurrent replacement can only cause
+    // a miss, never a hit on another bucket or a torn count. No user input
+    // or query tags are stored, only records copied from the immutable file.
+    pub(super) const SLOTS: usize = 1 << 15;
+    pub(in super::super) struct Snapshot {
+        file: File,
+        pub(super) header: [u8; 8],
+        pub(super) ranker: Vec<u8>,
+        cache: Box<[[AtomicU64; WAYS]]>,
     }
 
-    // SAFETY: The mapping owns an unlinked, immutable snapshot. Only
-    // shared slices are exposed, and the last owner releases the mapping.
-    unsafe impl Send for Mapping {}
-    unsafe impl Sync for Mapping {}
-
-    impl Mapping {
-        pub(super) fn snapshot(source: &File, len: usize) -> Option<Self> {
+    impl Snapshot {
+        pub(super) fn new(source: &File, len: usize) -> Option<Self> {
             let dir = PrivateDir::new().ok()?;
             let parent = File::open(&dir.0).ok()?;
             // SAFETY: Both descriptors and the C string outlive this call.
@@ -105,59 +147,61 @@ mod macos {
             if file.metadata().ok()?.len() != len as u64 {
                 return None;
             }
-            // SAFETY: The private clone has no writers and the length was
-            // rechecked after unlinking. mmap retains the file until munmap.
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return None;
-            }
-            let Some(start) = NonNull::new(ptr.cast()) else {
-                // SAFETY: A successful null mapping cannot form a Rust slice.
-                unsafe { libc::munmap(ptr, len) };
-                return None;
-            };
-            let map = Self { start, len };
-            // First use probes scattered buckets. Prefault on the background
-            // loader without pinning pages or creating dirty copies.
-            // Coalesce disk reads before touching the pages. If the hint is
-            // unavailable the same loop still warms the mapping.
+            let mut header = [0; 8];
+            file.read_exact_at(&mut header, 0).ok()?;
+            let mut ranker = vec![0; len - SentenceModel::SIZE];
+            file.read_exact_at(&mut ranker, SentenceModel::SIZE as u64)
+                .ok()?;
+            // Let the filesystem coalesce reads without faulting the entire
+            // table into this process. The hint is optional.
             let read_ahead = libc::radvisory {
                 ra_offset: 0,
                 ra_count: i32::try_from(len).ok()?,
             };
             // SAFETY: F_RDADVISE reads a radvisory from this live pointer.
-            unsafe {
-                libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const read_ahead);
-            }
-            for page in map.chunks(4096) {
-                std::hint::black_box(page[0]);
-            }
-            Some(map)
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &raw const read_ahead) };
+            let cache = (0..SLOTS)
+                .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+                .collect();
+            Some(Self {
+                file,
+                header,
+                ranker,
+                cache,
+            })
         }
-    }
 
-    impl std::ops::Deref for Mapping {
-        type Target = [u8];
-
-        fn deref(&self) -> &[u8] {
-            // SAFETY: The validated range remains readable until drop.
-            unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
+        pub(super) fn lookup(&self, index: usize, offset: usize, tag: u32) -> u32 {
+            let line = &self.cache[index % SLOTS];
+            let key = index as u64 + 1;
+            for way in line {
+                let bits = way.load(Ordering::Relaxed);
+                if bits >> 32 != key {
+                    return self.refill(line, key, offset, tag);
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let item = bits as u32;
+                if item == 0 || item & TAG == tag {
+                    return item;
+                }
+            }
+            0
         }
-    }
 
-    impl Drop for Mapping {
-        fn drop(&mut self) {
-            // SAFETY: This is the unique owner of the original mmap range.
-            unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+        fn refill(&self, line: &[AtomicU64; WAYS], key: u64, offset: usize, tag: u32) -> u32 {
+            let mut bytes = [0; STRIDE];
+            if self.file.read_exact_at(&mut bytes, offset as u64).is_err() {
+                // Retry on the next lookup. Never turn an I/O error into a cached miss.
+                return 0;
+            }
+            for (slot, &entry) in line.iter().zip(bytes.as_chunks::<4>().0) {
+                let item = u32::from_le_bytes(entry);
+                slot.store((key << 32) | u64::from(item), Ordering::Relaxed);
+                if item == 0 {
+                    break;
+                }
+            }
+            super::bucket_value(&bytes, tag)
         }
     }
 }
@@ -168,14 +212,14 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     #[test]
-    fn mapped_snapshot_survives_truncation_and_preserves_ranker_validation() {
+    fn cached_snapshot_survives_truncation_and_preserves_ranker_validation() {
         let dir = macos::PrivateDir::new().unwrap();
         let path = dir.0.join("model");
         let mut source = File::create_new(&path).unwrap();
         source.write_all(b"SLIMEL02").unwrap();
         source.set_len(SentenceModel::RANKED_SIZE as u64).unwrap();
         let model = SentenceModel::open(&path).unwrap();
-        assert!(matches!(model.table, Table::Mapped(_)));
+        assert!(matches!(model.table, Table::Snapshot(_)));
         source
             .seek(SeekFrom::Start(SentenceModel::SIZE as u64))
             .unwrap();
@@ -183,9 +227,40 @@ mod tests {
         assert!(SentenceModel::open(&path).is_none());
         source.set_len(0).unwrap();
         assert!(SentenceModel::open(&path).is_none());
-        assert_eq!(&model.table[..8], b"SLIMEL02");
-        assert_eq!(model.table[SentenceModel::SIZE], 0);
+        assert!(model.table.valid());
+        assert_eq!(model.table.ranker()[0], 0);
         assert_eq!(model.lookup(0).to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn concurrent_cache_collisions_cannot_mix_buckets() {
+        let dir = macos::PrivateDir::new().unwrap();
+        let path = dir.0.join("model");
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"SLIMEL01").unwrap();
+        file.set_len(SentenceModel::SIZE as u64).unwrap();
+        let index = macos::SLOTS;
+        for (bucket, count) in [(0, 1_u32), (index, 9_u32)] {
+            file.seek(SeekFrom::Start(8 + (STRIDE * bucket) as u64))
+                .unwrap();
+            for tag in 1..=8 {
+                file.write_all(&((count << 24) | tag).to_le_bytes())
+                    .unwrap();
+            }
+        }
+        let table = Table::open(&path).unwrap();
+        std::thread::scope(|scope| {
+            for (bucket, count) in [(0, 1_u32), (index, 9_u32)] {
+                let table = &table;
+                scope.spawn(move || {
+                    for i in 0..4096 {
+                        let tag = i % 8 + 1;
+                        assert_eq!(table.lookup(bucket, tag), (count << 24) | tag);
+                        assert_eq!(table.lookup(bucket, 9), 0);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

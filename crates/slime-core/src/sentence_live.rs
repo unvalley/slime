@@ -59,11 +59,7 @@ impl SentenceModel {
     }
 
     fn from_table(table: Table) -> Option<Self> {
-        let legacy = table.len() == Self::SIZE && table.starts_with(Self::MAGIC);
-        let ranked = table.len() == Self::RANKED_SIZE
-            && table.starts_with(b"SLIMEL02")
-            && ranker::valid(&table[Self::SIZE..]);
-        if !legacy && !ranked {
+        if !table.valid() {
             return None;
         }
         Some(Self {
@@ -87,20 +83,13 @@ impl SentenceModel {
     }
 
     fn lookup(&self, hash: u64) -> f32 {
-        let start = (hash >> 42) as usize * WAYS;
         let tag = u32::try_from((hash >> 18) & u64::from(TAG)).unwrap_or_default();
-        let offset = Self::MAGIC.len() + start * 4;
-        let bucket = &self.table[offset..offset + 4 * WAYS];
-        for &entry in bucket.as_chunks::<4>().0 {
-            let item = u32::from_le_bytes(entry);
-            if item == 0 {
-                break;
-            }
-            if item & TAG == tag {
-                return self.counts[(item >> 24) as usize];
-            }
+        let item = self.table.lookup((hash >> 42) as usize, tag);
+        if item == 0 {
+            0.
+        } else {
+            self.counts[(item >> 24) as usize]
         }
-        0.
     }
 
     fn likelihood<const BACKWARD: bool>(

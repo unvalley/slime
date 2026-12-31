@@ -351,7 +351,66 @@ struct NeuralService {
 }
 
 #[cfg(feature = "neural")]
-static NEURAL_SERVICE: OnceLock<Mutex<Option<NeuralService>>> = OnceLock::new();
+static NEURAL_SERVICE: OnceLock<Mutex<Option<PreparedModel>>> = OnceLock::new();
+
+#[cfg(all(feature = "neural", target_os = "macos"))]
+static MODEL_ACTIVITY: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(feature = "neural")]
+struct PreparedModel {
+    active: Option<NeuralService>,
+    #[cfg(target_os = "macos")]
+    last_use: std::time::Instant,
+}
+
+#[cfg(feature = "neural")]
+impl PreparedModel {
+    fn acquire(&mut self) -> Option<&NeuralService> {
+        if self.active.is_none() {
+            let path = NEURAL_MODEL_PATH.get()?;
+            let rescorer =
+                slime_neural::Rescorer::load_bounded(path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024);
+            NEURAL_LOAD_FAILED.store(rescorer.is_err(), Ordering::Release);
+            self.active = Some(NeuralService {
+                rescorer: rescorer.ok()?,
+            });
+            #[cfg(target_os = "macos")]
+            MODEL_ACTIVITY.notify_one();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.last_use = std::time::Instant::now();
+        }
+        self.active.as_ref()
+    }
+}
+
+// Metal retains the whole GGUF mapping. Use the existing loader thread to
+// release it between bursts of neural requests. Ordinary typing uses the
+// independent sentence table and never acquires this lock to update a timer.
+#[cfg(all(feature = "neural", target_os = "macos"))]
+fn release_idle_model(mut slot: std::sync::MutexGuard<'_, Option<PreparedModel>>) {
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+    while let Some(model) = slot.as_mut() {
+        if model.active.is_some() {
+            let remaining = IDLE.saturating_sub(model.last_use.elapsed());
+            if remaining.is_zero() {
+                // Serialize destruction with backend initialization and exit.
+                model.active.take();
+                continue;
+            }
+            let Ok((guard, _)) = MODEL_ACTIVITY.wait_timeout(slot, remaining) else {
+                return;
+            };
+            slot = guard;
+        } else {
+            let Ok(guard) = MODEL_ACTIVITY.wait(slot) else {
+                return;
+            };
+            slot = guard;
+        }
+    }
+}
 #[cfg(feature = "neural")]
 static NEURAL_MODEL_PATH: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(feature = "neural")]
@@ -725,7 +784,11 @@ fn load_neural_service(model_path: &Path) {
     if let Some(model) = sentence_model {
         let _ = SENTENCE_MODEL.set(model);
     }
-    let service = NeuralService { rescorer };
+    let service = PreparedModel {
+        active: Some(NeuralService { rescorer }),
+        #[cfg(target_os = "macos")]
+        last_use: std::time::Instant::now(),
+    };
     if !register_neural_exit_handler() {
         NEURAL_LOAD_FAILED.store(true, Ordering::Release);
         return;
@@ -739,6 +802,8 @@ fn load_neural_service(model_path: &Path) {
         slot.replace(service).is_none(),
         "neural initialization lock permits only one writer"
     );
+    #[cfg(target_os = "macos")]
+    release_idle_model(slot);
 }
 
 #[cfg(feature = "neural")]
@@ -763,6 +828,8 @@ extern "C" fn shutdown_neural_service() {
         let mut slot = slot.lock().ok()?;
         slot.take()
     });
+    #[cfg(target_os = "macos")]
+    MODEL_ACTIVITY.notify_one();
     // Drop outside the mutex. `Rescorer` orders its fields so the model is
     // released before the process-wide llama backend.
     drop(service);
@@ -778,13 +845,13 @@ pub extern "C" fn slime_neural_rescoring_status() -> u32 {
     }
     #[cfg(feature = "neural")]
     {
-        if NEURAL_SERVICE
+        if NEURAL_LOAD_FAILED.load(Ordering::Acquire) {
+            STATUS_NEURAL_LOAD_FAILED
+        } else if NEURAL_SERVICE
             .get()
             .is_some_and(|slot| slot.lock().is_ok_and(|service| service.is_some()))
         {
             STATUS_OK
-        } else if NEURAL_LOAD_FAILED.load(Ordering::Acquire) {
-            STATUS_NEURAL_LOAD_FAILED
         } else if NEURAL_MODEL_PATH.get().is_some() {
             STATUS_NEURAL_PREPARING
         } else {
@@ -819,10 +886,10 @@ fn process_event(handle: &mut SlimeHandle, event: InputEvent) -> Vec<SlimeAction
         let dictionary_only_ranking = handle
             .engine
             .candidate_rescore_requires_dictionary_only_ranking();
-        let Ok(service) = service.lock() else {
+        let Ok(mut service) = service.lock() else {
             return actions;
         };
-        let Some(service) = service.as_ref() else {
+        let Some(service) = service.as_mut().and_then(PreparedModel::acquire) else {
             return actions;
         };
         let has_right_context = !request.right_context.is_empty();
@@ -2882,12 +2949,15 @@ mod tests {
 
     #[cfg(feature = "neural")]
     fn measure_prefix_diagnostics() {
-        let service = super::NEURAL_SERVICE
+        let mut service = super::NEURAL_SERVICE
             .get()
             .expect("neural service should be initialized")
             .lock()
             .expect("neural service lock should not be poisoned");
-        let service = service.as_ref().expect("neural service should be loaded");
+        let service = service
+            .as_mut()
+            .and_then(super::PreparedModel::acquire)
+            .expect("neural service should be loaded");
         let request = || slime_neural::ScoreRequest {
             context: String::new(),
             right_context: String::new(),

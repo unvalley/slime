@@ -171,14 +171,14 @@ impl SentenceModel {
         let first = &ranked[0];
         // Incomplete words are poor evidence. Avoid doing the expensive
         // semantic pass on speculative text in the middle of a word.
-        if self.table.len() == Self::RANKED_SIZE
+        if !self.table.ranker().is_empty()
             && (first.stop >= -4.1 || first.surface.ends_with(super::is_live_converted_character))
         {
             let count = ranked.partition_point(|p| p.score - first.score <= 3000.);
             if count > 1 {
                 let mut best = 0.4;
                 self.compare_paths(&ranked[..count], minimum, &mut cache, |i, x| {
-                    let confidence = margin(&self.table[Self::SIZE..], x);
+                    let confidence = margin(self.table.ranker(), x);
                     if confidence > best {
                         winner = i;
                         best = confidence;

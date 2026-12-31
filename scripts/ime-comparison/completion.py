@@ -13,7 +13,7 @@ PUD = ROOT / "target/evaluation/ud-japanese-pud/r2.18/ja_pud-ud-test.conllu"
 PUD_SHA = "7ac51383189bdf5513102f9f8ac7ee1b967d5449f8c2dc1a9108fa21a8f1a688"
 
 
-def corpus(source, checksum, context=False, *, finished=False, all_scripts=False):
+def corpus(source, checksum, context=False, *, finished=False, all_scripts=False, leads=None):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Unexpected UD release")
@@ -52,7 +52,10 @@ def corpus(source, checksum, context=False, *, finished=False, all_scripts=False
                 lead = "".join(t[0] for t in preceding)
                 expected = "".join(t[1] for t in preceding)
                 if len(preceding) >= 2 and len(lead) <= 16:
-                    pairs.add((lead + reading, expected + surface))
+                    pair = (lead + reading, expected + surface)
+                    pairs.add(pair)
+                    if leads is not None:
+                        leads[pair] = expected
         if "BunsetuBILabel=B" in token[-1]:
             preceding.clear()
         preceding.append((reading, surface, pos))
@@ -63,7 +66,10 @@ def nouns():
     return sorted(corpus(GSD, GSD_SHA))
 
 
-def cases(suite):
+def cases(suite, *, leads=None):
+    if suite == "finished-context":
+        return [pair for name in ("context", "context-validation", "context-pud")
+                for pair in cases(name)]
     if suite in ("finished", "finished-all"):
         return sorted(corpus(GSD, GSD_SHA, finished=True, all_scripts=suite == "finished-all"))
     context = suite.startswith("context")
@@ -72,9 +78,9 @@ def cases(suite):
         return sorted(train)
     held = set()
     for split, checksum in VALIDATION:
-        held.update(corpus(GSD.with_name(f"ja_gsd-ud-{split}.conllu"), checksum, context))
+        held.update(corpus(GSD.with_name(f"ja_gsd-ud-{split}.conllu"), checksum, context, leads=leads))
     if suite.endswith("pud"):
-        return sorted(corpus(PUD, PUD_SHA, context) - train - held)
+        return sorted(corpus(PUD, PUD_SHA, context, leads=leads) - train - held)
     return sorted(held - train)
 
 
@@ -93,14 +99,14 @@ def main():
     parser.add_argument("--output", type=Path, default=OUTPUT / "gsd-completion.tsv")
     parser.add_argument("--suite", default="nouns", choices=(
         "nouns", "validation", "context", "context-validation", "pud", "context-pud",
-        "finished", "finished-all",
+        "finished", "finished-all", "finished-context",
     ))
     parser.add_argument("--omit", type=int, default=2, choices=range(1, 6))
     parser.add_argument("--romaji", action="store_true")
     args = parser.parse_args()
     pairs = cases(args.suite)
 
-    finished = args.suite in ("finished", "finished-all")
+    finished = args.suite.startswith("finished")
 
     def prompt(reading):
         return reading if finished else reading[:-args.omit]

@@ -1,5 +1,7 @@
 """Compare the first Tab and first three suggestions for identical romaji prefixes."""
+from collections import Counter
 import argparse
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +16,54 @@ def prompts(groups):
     return sorted(keys, key=lambda k: hashlib.sha256(k.encode()).digest())
 
 
+def rank_of(menu, word):
+    return menu.index(word) + 1 if word in menu else 0
+
+
+def miss_reason(menu, expected, lead):
+    if not menu:
+        return "no-menu"
+    if expected == menu[0]:
+        return "hit"
+    if expected in menu:
+        return "lower-rank"
+    if lead and not any(item.startswith(lead) for item in menu):
+        return "different-lead"
+    return "missing-word"
+
+
+def loss_report(groups, outputs, leads, path):
+    """Keep the union of Apple-only hits before and after, at either cutoff."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    counts = Counter()
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(["group", "keys", "reading", "expected", "lead", "apple_rank",
+                         "engine", "rank", "lost_top1", "lost_top3", "reason", "menu"])
+        for group, pairs in groups.items():
+            for reading, word in pairs:
+                keys = romaji(reading[:-2])
+                apple = rank_of(outputs["Apple"][keys], word)
+                if not apple:
+                    continue
+                lead = leads.get((reading, word), "") if group.startswith("context") else ""
+                rows = []
+                for label, results in outputs.items():
+                    if label == "Apple":
+                        continue
+                    menu = results[keys]
+                    rank = rank_of(menu, word)
+                    reason = miss_reason(menu, word, lead)
+                    lost_first, lost_three = apple == 1 and rank != 1, not rank
+                    if lost_first or lost_three:
+                        counts[label, reason] += 1
+                    rows.append([group, keys, reading, word, lead, apple, label, rank,
+                                 lost_first, lost_three, reason, "|".join(menu)])
+                if any(row[8] or row[9] for row in rows):
+                    writer.writerows(rows)
+    print("Apple-only cases", dict(counts))
+
+
 def evaluate(groups, outputs):
     regressions = False
     for name, pairs in [*groups.items(), ("total", sum(groups.values(), []))]:
@@ -26,6 +76,14 @@ def evaluate(groups, outputs):
                 hits[label] = {i for i, (r, w) in enumerate(pairs)
                                if w in results[romaji(r[:-2])][:rank]}
             print(f"top{rank}", {label: len(v) for label, v in hits.items()})
+            if rank == 1:
+                for label, values in outputs.items():
+                    shown = sum(bool(values[romaji(r[:-2])]) for r, _ in pairs)
+                    print(label, "first when shown", f"{len(hits[label])}/{shown}",
+                          "wrong first", shown - len(hits[label]))
+            for label in hits.keys() - {"Apple"}:
+                print(label, "only", len(hits[label] - hits["Apple"]),
+                      "Apple only", len(hits["Apple"] - hits[label]))
             if "previous" in hits:
                 regressions |= bool(hits["previous"] - hits["Slime"])
                 print("gained", len(hits["Slime"] - hits["previous"]),
@@ -41,10 +99,13 @@ def main():
     parser.add_argument("--apple", type=Path, default=OUTPUT / "apple-predictions.json")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--output", type=Path, default=OUTPUT / "slime-predictions.jsonl")
+    parser.add_argument("--loss-report", type=Path, help="Local TSV of Apple-only hits and outcomes")
     args = parser.parse_args()
-    if args.previous and args.previous.resolve() == args.output.resolve():
-        parser.error("Save new predictions separately from --previous")
-    groups = {name: cases(name) for name in ("context-validation", "validation", "context-pud", "pud")}
+    paths = [p.resolve() for p in (args.apple, args.output, args.previous, args.loss_report) if p]
+    if len(set(paths)) != len(paths):
+        parser.error("Use distinct files for captures, results and reports")
+    leads = {} if args.loss_report else None
+    groups = {name: cases(name, leads=leads) for name in ("context-validation", "validation", "context-pud", "pud")}
     keys = prompts(groups)
     request = [[k, ""] for k in keys]
     if args.capture_apple:
@@ -66,6 +127,8 @@ def main():
         for k, options in results.items():
             print(json.dumps([k, *options], ensure_ascii=False), file=output)
     outputs["Slime"] = results
+    if args.loss_report:
+        loss_report(groups, outputs, leads, args.loss_report)
     evaluate(groups, outputs)
 
 

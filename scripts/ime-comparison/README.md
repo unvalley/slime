@@ -154,6 +154,26 @@ python3 "$s/predictions.py" --bundle "$app" --previous target/before.jsonl --out
 
 補完は GSD dev/test と PUD の文中名詞と単独名詞の計1,107件。読みの末尾2文字を除いたローマ字入力1,106通りを両者で共有する。Apple の採取は約20分。最後のキーから400ミリ秒待ち、Tab ごとに25ミリ秒待って本文に現れる文字列を最大3件記録する。初期値または同じ候補に戻ると打ち切る。通常変換が混ざる可能性があり、候補ウィンドウ内の全項目を取得する方法とは結果が異なる。Slime は表示候補の先頭3件を取り、Tab で第1候補が確定することも確認する。候補なしも分母に含め、完全一致で採点する。旧版の正解を1件でも失うと比較コマンドは失敗する。
 
+### 補完の取りこぼしと定型表現の検証
+
+```sh
+out=target/evaluation/ime-comparison
+python3 "$s/predictions.py" --bundle "$app" --previous target/before.jsonl \
+  --output "$out/after.jsonl" --loss-report "$out/apple-losses.tsv"
+python3 "$s/expressions.py" --baseline-bundle "$previous_app" --bundle "$app"
+```
+
+`--loss-report` は1位と上位3件のどちらかで、変更前または変更後に Apple だけが正解した全入力を出力する。判定はスイートごとに行い、同じ入力に複数の正解例がある場合も各例を残す。順位の 0 は候補外を示す。出力はほかの生データと同様にローカルで扱う。
+
+- `no-menu` は候補なし、`lower-rank` は正解が2、3位にある例。
+- `different-lead` は先行文節の表記がどの候補でも一致しない例。文中名詞では直前の助詞までを照合する。
+- `missing-word` はそれ以外の候補外。辞書未収録に加え、順位や表示制御による除外も含む。
+- `hit` は1位正解。`lost_top1` と `lost_top3` はそれぞれ Apple だけが正解した場合に真になる。
+
+`first when shown` は候補を表示した入力に限った1位の的中率。`wrong first` は表示したが1位が一致しなかった件数。入力を終えた後の表示は `completion.py` の `--suite finished-all --romaji` で単語、`--suite finished-context --romaji` で文中名詞を測る。後者は GSD train・dev/test と PUD の文中名詞を、読みを省略せずに比較する。どちらも旧版で表示がなかった入力に新たな候補が出ると失敗する。
+
+`expressions.py` は `$previous_app` と `$app` に旧版と新版のアプリを指定する。収録したことわざ・四字熟語などの読みを再生し、末尾2文字を除いた補完、全文のライブ変換と Space、全文入力後の候補表示、入力中に再度変化した表記を比較する。収録語の動作確認なので、一般文の評価には合算しない。
+
 ## 文中の名詞補完用データを組み込む
 
 追加の頻度表と単語ベクトルはローカルで作る。データを指定しないビルドでは従来の補完を使う。データと同じフォルダに配布条件と出典を置く。macOS アプリを作るときはこれらも同梱する。生成物と元データはリポジトリには追加しない。

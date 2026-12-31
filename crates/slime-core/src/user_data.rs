@@ -313,6 +313,13 @@ impl UserData {
             .map(|entry| (entry.reading.as_str(), entry.surface.as_str()))
     }
 
+    // Membership does not require collecting, sorting or ranking
+    // the history entries on each key.
+    pub(crate) fn has_personal_spelling(&self, reading: &str) -> bool {
+        self.exact_dictionary_surfaces(reading).next().is_some()
+            || self.history.iter().any(|e| e.reading == reading)
+    }
+
     #[must_use]
     pub fn exact_history_surfaces(&self, reading: &str) -> Vec<&str> {
         let (established, transient) = self.exact_history_surfaces_by_strength(reading);

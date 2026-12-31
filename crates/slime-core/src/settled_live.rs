@@ -33,6 +33,41 @@ impl SlimeEngine {
                 .is_some_and(|word| word.starts_with(tail))
     }
 
+    // A literal hold defers a weak fragment without feeding kana back
+    // to the ranker. Release it on the next independent word or when
+    // the reading leaves the expression table.
+    pub(super) fn defer_expression_fragment(
+        &mut self,
+        held: Option<&LiveStablePrefix>,
+        previous: Option<&super::LivePreview>,
+    ) {
+        let Some(now) = self.live_preview.as_ref() else {
+            return;
+        };
+        if let Some(literal) = held.filter(|h| h.reading == h.surface) {
+            if let Some(tail) = now.reading.strip_prefix(&literal.reading)
+                && now.surface.ends_with(tail)
+                && super::expressions::unresolved(&now.reading)
+                && (tail.is_empty() || !self.dictionary.has_exact_entry(&now.reading, &now.surface))
+            {
+                self.held_preview = Some(literal.clone());
+            }
+            return;
+        }
+        if now.reading != now.surface
+            && now.reading == self.reading
+            && super::expressions::fragment(&self.reading)
+            && !previous.is_some_and(|p| p.surface.contains(super::is_live_converted_character))
+            && self.dictionary.weak_fragment(&now.reading, &now.surface)
+            && !self.user_data.has_personal_spelling(&self.reading)
+        {
+            self.held_preview = Some(LiveStablePrefix {
+                reading: self.reading.clone(),
+                surface: self.reading.clone(),
+            });
+        }
+    }
+
     // Display-only continuity. A temporary loss of lattice coverage must
     // not erase several converted characters, then paint them back on
     // the next key. Never feed the retained surface back into ranking.
@@ -112,7 +147,11 @@ impl SlimeEngine {
                     // 一派 + い must remain eligible for いっぱい.
                     && self.dictionary.has_exact_reading(&word.repeat(2))
             });
-        if speculative || weak_noun_swap || rollback || short_gap || repeating {
+        let expression_gap = new == self.reading
+            && surface.chars().nth(1).is_some()
+            && surface.contains(super::is_kanji_character)
+            && super::expressions::unresolved(new);
+        if speculative || weak_noun_swap || rollback || short_gap || repeating || expression_gap {
             self.held_preview = Some(LiveStablePrefix {
                 reading: reading.clone(),
                 surface: surface.clone(),

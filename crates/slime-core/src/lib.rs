@@ -5750,6 +5750,23 @@ impl SlimeEngine {
     }
 
     fn pending_keeps_current_preview(&self, pending: &str) -> bool {
+        // Neither a provisional nasal nor a doubled consonant should
+        // release a deferred fragment before the next vowel.
+        if pending == "n"
+            && self
+                .held_preview
+                .as_ref()
+                .is_some_and(|h| h.reading == h.surface && self.reading == h.reading)
+        {
+            return true;
+        }
+        if !pending.is_empty()
+            && self.held_preview.is_some()
+            && self.reading.ends_with('っ')
+            && expressions::is_distinctive(&self.reading)
+        {
+            return true;
+        }
         let Some(preview) = &self.live_preview else {
             return false;
         };
@@ -5883,8 +5900,10 @@ impl SlimeEngine {
                 }
                 if self.keep_preview_before_pending_n(previous.as_ref()) {
                     self.live_preview = previous;
+                    self.held_preview = held;
                 } else {
                     self.guard_live_rollback(held.as_ref(), previous.as_ref());
+                    self.defer_expression_fragment(held.as_ref(), previous.as_ref());
                 }
                 return;
             }
@@ -5899,6 +5918,7 @@ impl SlimeEngine {
                 .as_ref()
                 .is_some_and(|preview| preview.reading == self.reading)
         {
+            self.held_preview = held;
             return;
         }
 

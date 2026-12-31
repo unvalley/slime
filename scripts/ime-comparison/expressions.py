@@ -65,7 +65,7 @@ def main():
     print("lexicon checks", dict(paired))
     print("before", dict(totals[0]))
     print("after", dict(totals[1]))
-    if not paired["count"] or totals[1]["unstable"] > totals[0]["unstable"] or totals[1]["after"]:
+    if not paired["count"] or paired["more_rewrites"] or totals[1]["after"]:
         raise SystemExit("Review expression display regressions")
     if any(value for key, value in paired.items() if key.startswith("lost_")):
         raise SystemExit("Previously correct expressions were lost")

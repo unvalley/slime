@@ -314,10 +314,14 @@ impl SlimeEngine {
         let (left, right) = self.conversion_contexts(None);
         let choice =
             resolve(&self.dictionary, reading, left.unwrap_or_default(), right).or_else(|| {
-                super::expressions::partial(reading).map(|surface| Choice {
-                    surface,
-                    contextual: false,
-                })
+                super::expressions::partial(reading)
+                    .or_else(|| {
+                        super::expressions::extend_tail(reading, self.live_preview.as_ref()?)
+                    })
+                    .map(|surface| Choice {
+                        surface,
+                        contextual: false,
+                    })
             })?;
         if self
             .user_data

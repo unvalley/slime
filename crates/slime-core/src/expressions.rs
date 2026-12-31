@@ -8,8 +8,22 @@ struct Expression {
     minimum: usize,
 }
 
+// Reject most non-matches before searching the sorted table. Kana
+// occupy three bytes. Collisions in the low six bits only cost a lookup.
+const INITIALS: [u64; 64] = {
+    let mut bits = [0; 64];
+    let mut i = 0;
+    while i < ENTRIES.len() {
+        let key = ENTRIES[i].reading.as_bytes();
+        bits[(key[2] & 63) as usize] |= 1 << (key[5] & 63);
+        i += 1;
+    }
+    bits
+};
+
 fn lookup(prefix: &str) -> Option<(usize, &'static Expression)> {
-    if prefix.len() < 4 * 'あ'.len_utf8() {
+    let bytes = prefix.as_bytes();
+    if bytes.len() < 6 || INITIALS[usize::from(bytes[2] & 63)] & (1 << (bytes[5] & 63)) == 0 {
         return None;
     }
     let i = ENTRIES.partition_point(|e| e.reading < prefix);
@@ -33,14 +47,68 @@ fn distinctive(prefix: &str) -> Option<&'static Expression> {
     .then_some(entry)
 }
 
+// A prefix can explain a temporary gap in dictionary coverage without
+// being distinctive enough to complete, or even convert, the expression.
+pub(super) fn unresolved(prefix: &str) -> bool {
+    lookup(prefix).is_some_and(|(i, e)| {
+        prefix.len() < e.minimum
+            || ENTRIES
+                .get(i + 1)
+                .is_some_and(|next| next.reading.starts_with(prefix))
+    })
+}
+
+// A weak fragment one or two kana short of a compound boundary
+// should stay editable. Leave established words alone.
+pub(super) fn fragment(reading: &str) -> bool {
+    reading.len() <= 4 * 'あ'.len_utf8()
+        && lookup(reading).is_some_and(|(_, e)| {
+            e.head_bytes > reading.len() && e.head_bytes - reading.len() <= 2 * 'あ'.len_utf8()
+        })
+}
+
+// Keep a literal tail after an already displayed particle. The typed
+// prefix and its surface must agree on both sides of that boundary.
+pub(super) fn extend_tail(reading: &str, old: &super::LivePreview) -> Option<String> {
+    let (_, e) = lookup(reading)?;
+    if reading.len() >= e.minimum || !reading.starts_with(&old.reading) {
+        return None;
+    }
+    let fixed = old
+        .surface
+        .trim_end_matches(|c: char| matches!(c, 'ぁ'..='ゖ'));
+    let kana = &old.surface[fixed.len()..];
+    let ch = kana.chars().next()?;
+    if fixed.is_empty()
+        || !matches!(ch, 'に' | 'の' | 'を' | 'は')
+        || !old.reading.ends_with(kana)
+        || !e.surface.strip_prefix(fixed)?.starts_with(ch)
+    {
+        return None;
+    }
+    Some(super::joined_live_surface(
+        &old.surface,
+        &reading[old.reading.len()..],
+    ))
+}
+
 // An n before に or の is not a tentative final nasal in this phrase.
 pub(super) fn takes_n_syllable(prefix: &str) -> bool {
-    distinctive(prefix)
-        .is_some_and(|e| e.reading[prefix.len()..].starts_with(['な', 'に', 'ぬ', 'ね', 'の']))
+    prefix.len() >= 4 * 'あ'.len_utf8()
+        && lookup(prefix).is_some_and(|(_, e)| {
+            e.reading[prefix.len()..].starts_with(['な', 'に', 'ぬ', 'ね', 'の'])
+        })
+}
+
+pub(super) fn is_distinctive(prefix: &str) -> bool {
+    distinctive(prefix).is_some()
 }
 
 pub(super) fn partial(prefix: &str) -> Option<String> {
     let entry = distinctive(prefix)?;
+    // A single glyph can be only part of the current name (天野).
+    // Wait for the whole expression before replacing that name.
+    entry.head.chars().nth(1)?;
     Some(super::joined_live_surface(
         entry.head,
         prefix.get(entry.head_bytes..)?,
@@ -457,6 +525,21 @@ mod tests {
             engine.handle(InputEvent::Character(c));
         }
         engine
+    }
+
+    #[test]
+    fn partial_heads_do_not_flash_or_consume_the_next_nasal() {
+        for (keys, expected) in [
+            ("isshinn", "いっしん"),
+            ("tennpenn", "てんぺん"),
+            ("tekizai", "てきざい"),
+            ("nekonikatsu", "猫にかつ"),
+            ("oninoinu", "鬼のいぬ"),
+            ("shinnjiru", "信じる"),
+            ("ichinennhodo", "1年ほど"),
+        ] {
+            assert_eq!(compose(keys).snapshot().preedit, expected, "{keys}");
+        }
     }
 
     #[test]

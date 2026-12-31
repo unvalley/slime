@@ -2737,6 +2737,23 @@ impl Dictionary {
         cost
     }
 
+    /// A standalone noun outweighs a competing suffix or verb stem.
+    #[must_use]
+    pub fn weak_fragment(&self, reading: &str, surface: &str) -> bool {
+        let mut weak = false;
+        let mut common = false;
+        self.for_each_exact(reading, |e| {
+            if e.surface == surface {
+                weak |= matches!(e.left_id, 1970..=2040)
+                    || (reading.len() >= 3 * 'あ'.len_utf8()
+                        && (e.word_cost > 4700 || e.left_id < 1800));
+                common |= matches!(e.left_id, 1841 | 1851 | 1902 | 1913 | 1929 | 1931)
+                    && e.word_cost <= 4500;
+            }
+        });
+        weak && !common
+    }
+
     /// A common independent word should close the completion panel.
     /// A cheaper literal extension is evidence of an unfinished stem.
     #[must_use]

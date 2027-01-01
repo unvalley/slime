@@ -133,6 +133,36 @@ def check_committed_context(engine):
     print(len(checks), "committed context checks passed")
 
 
+def check_potential_verbs(engine):
+    verbs = [
+        ("さわれる", "触れる"), ("たたける", "叩ける"), ("はおれる", "羽織れる"),
+        ("めざせる", "目指せる"), ("もぐれる", "潜れる"), ("つのれる", "募れる"),
+        ("よみとける", "読み解ける"), ("つかいまわせる", "使い回せる"),
+    ]
+    for reading, verb in verbs:
+        keys = romaji(reading)
+        for suffix in ("", "のか", "か", "のですか"):
+            full = keys + romaji(suffix)
+            expected = verb + suffix
+            observed = engine.replay(full)
+            menu = engine.replay(full, candidates=True)
+            if observed != (expected, expected) or menu:
+                raise AssertionError((full, expected, observed, menu))
+        for tail in ("no", "nok"):
+            menu = engine.replay(keys + tail, tab=True, candidates=True)
+            if menu[:1] != [verb + "のか"]:
+                raise AssertionError((keys + tail, menu))
+    full = "sawarerunokawakaranai"
+    for i, update in enumerate(trace(engine, full), start=1):
+        if i >= len("sawareru") and not update.startswith("触れる"):
+            raise AssertionError((full[:i], update))
+        if i >= len("sawarerunoka"):
+            menu = engine.replay(full[:i], candidates=True)
+            if any(not word.startswith("触れるのか") for word in menu):
+                raise AssertionError((full[:i], menu))
+    print(len(verbs), "potential verb checks passed")
+
+
 def check_phonetic_tails(engine):
     # Score the high-accuracy path at each key. Checking Space alone misses
     # a stale katakana prefix, including after an explicit second n.
@@ -309,6 +339,7 @@ def main():
     check_live_context(current)
     check_homophones(current)
     check_committed_context(current)
+    check_potential_verbs(current)
     check_phonetic_tails(current)
     check_live_tail_continuity(current)
     check_word_pairs(current)

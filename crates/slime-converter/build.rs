@@ -22,6 +22,8 @@ mod connections;
 mod continuations;
 #[path = "build/ordinals.rs"]
 mod ordinals;
+#[path = "src/potential.rs"]
+mod potential;
 #[path = "build/prediction.rs"]
 mod prediction;
 #[path = "build/time.rs"]
@@ -50,6 +52,8 @@ fn main() {
         println!("cargo::rerun-if-changed={}", path.display());
         read_entries_by_reading(&path, &mut by_reading);
     }
+    println!("cargo::rerun-if-changed=src/potential.rs");
+    add_potential_verbs(&mut by_reading);
     println!("cargo::rerun-if-changed=build/ordinals.rs");
     ordinals::add(&mut by_reading);
     println!("cargo::rerun-if-changed=build/time.rs");
@@ -103,6 +107,30 @@ fn main() {
     .expect("write word prefix index");
     write_reverse_dictionary(&by_reading, Path::new(&out_dir));
     write_compact_dictionary(by_reading, Path::new(&out_dir));
+}
+
+// Add the same POS forms as 泳げる. Reuse the cost of the attested
+// conditional and keep any existing entry for that reading and POS.
+fn add_potential_verbs(entries: &mut BTreeMap<String, Vec<Entry>>) {
+    for &(stem, word) in potential::STEMS {
+        let cost = entries[stem]
+            .iter()
+            .find(|e| e.surface == word && matches!(e.left_id, 720 | 728 | 804 | 833))
+            .expect("attested godan conditional")
+            .word_cost;
+        for (suffix, id) in [("る", 680), ("", 694), ("", 701), ("れ", 645)] {
+            let list = entries.entry(format!("{stem}{suffix}")).or_default();
+            let surface = format!("{word}{suffix}");
+            if !list.iter().any(|e| e.left_id == id && e.surface == surface) {
+                list.push(Entry {
+                    surface,
+                    left_id: id,
+                    right_id: id,
+                    word_cost: cost,
+                });
+            }
+        }
+    }
 }
 
 fn write_reverse_dictionary(by_reading: &BTreeMap<String, Vec<Entry>>, out: &Path) {

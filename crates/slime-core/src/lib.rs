@@ -8025,6 +8025,9 @@ impl SlimeEngine {
             }
         }
 
+        if automatic && !suggestions.is_empty() {
+            self.filter_predicate_suggestions(&mut suggestions);
+        }
         if !suggestions.is_empty() && self.completed_word_needs_no_menu(&mut suggestions, automatic)
         {
             suggestions.clear();

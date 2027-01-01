@@ -220,6 +220,22 @@ impl SlimeEngine {
         if !self.preferences.live_conversion || self.reading != reading {
             return None;
         }
+        // Space can otherwise re-split an already displayed verb when
+        // the question is followed by an independent predicate.
+        if let Some((verb, tail)) = reading.rsplit_once("のか")
+            && matches!(
+                tail,
+                "わからない" | "わかる" | "もしれない" | "わかりません"
+            )
+            && let Some(live) = &self.live_preview
+            && live.reading == reading
+            && let Some((word, shown_tail)) = live.surface.rsplit_once("のか")
+            && shown_tail == tail
+            && self.dictionary.ends_completion_verb(verb, word)
+            && !self.live_ranking_target_is_personalized(reading)
+        {
+            return Some(&live.surface);
+        }
         let suffix = ending(reading)?;
         let visible = match &self.live_preview {
             Some(p) if p.reading == reading => &p.surface,

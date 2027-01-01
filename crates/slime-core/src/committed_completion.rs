@@ -8,21 +8,40 @@ impl SlimeEngine {
         prefix: &str,
         pending: &str,
     ) -> Option<(String, String)> {
+        if self.live_preview_suppressed || self.is_private() {
+            return None;
+        }
         let (left, right) = self.conversion_contexts(None);
-        let left = left?.trim_end_matches([' ', '　']);
-        if left.is_empty()
-            || self.live_preview_suppressed
+        let (full, word) = self.potential_completion(prefix, pending).or_else(|| {
+            let left = left?.trim_end_matches([' ', '　']);
+            predicate::completion(&self.dictionary, prefix, pending, left)
+                .or_else(|| self.homophone_completion(prefix, pending, left, right))
+        })?;
+        // Check personal entries only after finding an actual extension.
+        // Most keys should never need to scan the user dictionary.
+        if right.starts_with(full.strip_prefix(prefix)?)
             || self
                 .user_data
                 .exact_dictionary_surfaces(prefix)
                 .next()
                 .is_some()
+            || self
+                .user_data
+                .exact_dictionary_surfaces(&full)
+                .any(|s| s != word)
         {
             return None;
         }
-        if let Some(pair) = predicate::completion(&self.dictionary, prefix, pending, left) {
-            return (!right.starts_with(&pair.0[prefix.len()..])).then_some(pair);
-        }
+        Some((full, word))
+    }
+
+    fn homophone_completion(
+        &self,
+        prefix: &str,
+        pending: &str,
+        left: &str,
+        right: &str,
+    ) -> Option<(String, String)> {
         let head = if prefix == "ほか" && hokan::left_cue(left).is_some() {
             "ほかん"
         } else if let Some(&head) = homophones::HEADS
@@ -42,6 +61,75 @@ impl SlimeEngine {
         }
         let choice = homophones::resolve(&self.dictionary, head, left, right)?;
         choice.contextual.then(|| (head.to_owned(), choice.surface))
+    }
+
+    // Apply to automatic guesses only, including the frames between kana.
+    // A longer noun must not steal the particle in 触れるのかわからない.
+    pub(super) fn filter_predicate_suggestions(&self, menu: &mut Vec<String>) {
+        let reading = self.reading.as_str();
+        let shown = self
+            .live_preview
+            .as_ref()
+            .map_or(reading, |p| p.surface.as_str());
+        if let Some((kana, suffix)) = reading.rsplit_once('の') {
+            let displayed = shown.rsplit_once('の').map(|(head, _)| head);
+            let verb = displayed.filter(|head| self.dictionary.ends_completion_verb(kana, head));
+            // Do not infer a question from the pronunciation alone.
+            // 学校の川… has the same final sound as 買うのか…
+            if let Some(particle) = suffix
+                .chars()
+                .next()
+                .filter(|c| matches!(c, 'か' | 'が' | 'で' | 'に' | 'は' | 'を' | 'も' | 'だ'))
+                && (verb.is_some()
+                    || self.dictionary.has_terminal_verb(kana)
+                    || kana.ends_with("する")
+                    || displayed.is_some_and(|head| {
+                        head.ends_with(['る', 'た', 'い'])
+                            && head.contains(super::is_kanji_character)
+                    }))
+            {
+                let chain =
+                    &reading[kana.len()..kana.len() + 'の'.len_utf8() + particle.len_utf8()];
+                menu.retain(|s| s.contains(chain));
+            }
+            if let Some(verb) = verb {
+                menu.retain(|s| {
+                    s.strip_prefix(verb)
+                        .is_some_and(|tail| tail.starts_with('の'))
+                });
+                return;
+            }
+        }
+        if self.romaji.pending().is_empty() && self.dictionary.ends_completion_verb(reading, shown)
+        {
+            menu.retain(|s| s.starts_with(shown));
+        }
+    }
+
+    // A complete verb alone does not imply a question. Wait for の
+    // and respect a trailing consonant (のd can still become ので).
+    fn potential_completion(&self, prefix: &str, pending: &str) -> Option<(String, String)> {
+        if let Some(verb) = prefix.strip_suffix('の')
+            && let Some(stem) = verb.strip_suffix('る')
+            && matches!(pending, "" | "k")
+        {
+            if let Some(word) = self.dictionary.potential_stem(stem) {
+                return Some((format!("{prefix}か"), format!("{word}るのか")));
+            }
+            // Already recorded verbs need no new lexical entry. Only
+            // extend the displayed form on explicit phonetic evidence.
+            let visible = self.live_preview.as_ref()?.surface.strip_suffix('の')?;
+            if pending == "k" && self.dictionary.ends_completion_verb(verb, visible) {
+                return Some((format!("{prefix}か"), format!("{visible}のか")));
+            }
+        }
+        if matches!(pending, "" | "r")
+            && prefix.ends_with(['え', 'け', 'げ', 'せ', 'て', 'ね', 'べ', 'め', 'れ'])
+        {
+            let word = self.dictionary.potential_stem(prefix)?;
+            return Some((format!("{prefix}る"), format!("{word}る")));
+        }
+        None
     }
 }
 
@@ -63,6 +151,99 @@ mod tests {
             e.handle(InputEvent::Character(c));
         }
         e
+    }
+
+    #[test]
+    fn potential_verb_questions_preserve_the_verb_at_every_key() {
+        for (left, keys, base, expected) in [
+            ("", "sawarerunoka", "触れる", "触れるのか"),
+            ("これを", "sawarerunoka", "触れる", "触れるのか"),
+            ("", "tatakerunoka", "叩ける", "叩けるのか"),
+            ("", "mogurerunoka", "潜れる", "潜れるのか"),
+            ("", "tsunorerunoka", "募れる", "募れるのか"),
+        ] {
+            let mut e = engine(left, "");
+            for (i, c) in keys.chars().enumerate() {
+                e.handle(InputEvent::Character(c));
+                let state = e.snapshot();
+                if i + 1 >= keys.len() - 4 {
+                    assert!(state.preedit.starts_with(base), "{keys}: {state:?}");
+                }
+                if i + 1 == keys.len() - 4 || i + 1 == keys.len() {
+                    assert_eq!(state.candidates, Vec::<String>::new(), "{keys}");
+                }
+            }
+            assert_eq!(e.snapshot().preedit, expected);
+            e.handle(InputEvent::Space);
+            assert_eq!(e.snapshot().preedit, expected);
+            assert!(!e.snapshot().candidates.iter().any(|c| c.contains("割れる")));
+        }
+    }
+
+    #[test]
+    fn potential_completion_respects_boundaries_and_the_next_syllable() {
+        for keys in ["sawarerunod", "sawarerunog", "sawarerunoh"] {
+            let e = engine("", keys);
+            assert!(!e.snapshot().candidates.iter().any(|w| w == "触れるのか"));
+        }
+        let mut e = engine("", "sawarerunoka");
+        for ch in "wakaranai".chars() {
+            e.handle(InputEvent::Character(ch));
+            assert!(
+                e.snapshot()
+                    .candidates
+                    .iter()
+                    .all(|c| c.starts_with("触れるのか"))
+            );
+        }
+        let mut e = engine("", "");
+        e.set_external_context("これを", "か");
+        assert!(e.committed_completion("さわれるの", "k").is_none());
+        for (keys, expected) in [
+            ("sawareruno", "触れるの"),
+            ("sawarenai", "触れない"),
+            ("sawaremasu", "触れます"),
+            ("sawarerunodesuka", "触れるのですか"),
+            ("sawarerunokawakaranai", "触れるのかわからない"),
+        ] {
+            let mut e = engine("", keys);
+            assert_eq!(e.snapshot().preedit, expected, "{keys}");
+            assert!(
+                e.handle(InputEvent::Enter)
+                    .contains(&SlimeAction::Commit(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn questions_do_not_turn_into_nouns_and_nouns_still_complete() {
+        for verb in [
+            "kau", "yomu", "otosu", "aruku", "oyogu", "asobu", "matsu", "sawareru",
+        ] {
+            let mut e = engine("", verb);
+            for ch in "nokawakaranai".chars() {
+                e.handle(InputEvent::Character(ch));
+                for candidate in e.snapshot().candidates {
+                    assert!(
+                        !candidate.contains("の川") && !candidate.contains("ノ川"),
+                        "{candidate}"
+                    );
+                }
+            }
+        }
+        let e = engine("", "gakkounokawaka");
+        let mut menu = vec!["学校の川上".to_owned()];
+        e.filter_predicate_suggestions(&mut menu);
+        assert_eq!(menu, ["学校の川上"]);
+        for (keys, expected) in [
+            ("haorerunokawakaranai", "羽織れるのかわからない"),
+            ("sawarerunokawakaranai", "触れるのかわからない"),
+        ] {
+            let mut e = engine("", keys);
+            assert_eq!(e.snapshot().preedit, expected);
+            e.handle(InputEvent::Space);
+            assert_eq!(e.snapshot().preedit, expected);
+        }
     }
 
     #[test]
@@ -104,6 +285,10 @@ mod tests {
     fn tab_uses_the_committed_context_but_only_learns_the_complete_target() {
         for (left, keys, word, full) in [
             ("写真", "wonoseta", "を載せたい", "をのせたい"),
+            ("", "sawarer", "触れる", "さわれる"),
+            ("", "sawareruno", "触れるのか", "さわれるのか"),
+            ("これを", "sawarerunok", "触れるのか", "さわれるのか"),
+            ("", "yomerunok", "読めるのか", "よめるのか"),
             ("写真を", "noseta", "載せたい", "のせたい"),
             ("車に", "noset", "乗せたい", "のせたい"),
             ("コードを", "kakita", "書きたい", "かきたい"),
@@ -224,6 +409,7 @@ mod tests {
             ..e.preferences
         });
         assert!(e.committed_completion("のせた", "").is_none());
+        assert!(e.committed_completion("さわれるの", "k").is_none());
         for c in "noseta".chars() {
             e.handle(InputEvent::Character(c));
         }

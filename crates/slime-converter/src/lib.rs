@@ -8,6 +8,7 @@ mod connections;
 mod continuations;
 use connections::ConnectionMatrix;
 pub use continuations::sentence_context;
+mod potential;
 mod pronunciation;
 mod ranking;
 mod sentence;
@@ -2741,6 +2742,28 @@ impl Dictionary {
         self.collect_completions(prefix, false)
     }
 
+    /// A reviewed potential stem added to the bundled lexicon.
+    #[must_use]
+    pub fn potential_stem(&self, reading: &str) -> Option<&'static str> {
+        self.bundled?;
+        let i = potential::STEMS
+            .binary_search_by_key(&reading, |&(kana, _)| kana)
+            .ok()?;
+        Some(potential::STEMS[i].1)
+    }
+
+    /// A possible predicate before のか, even when the live display has
+    /// not decided between a verb and another spelling of the same reading.
+    #[must_use]
+    pub fn has_terminal_verb(&self, reading: &str) -> bool {
+        let mut found = false;
+        self.for_each_exact(reading, |entry| {
+            found |= matches!(entry.left_id, 680 | 723 | 731 | 813 | 837)
+                && entry.left_id == entry.right_id;
+        });
+        found
+    }
+
     /// An observed verb must be in a form that can modify the next noun.
     /// A final る alone is not enough evidence (e.g. ビル).
     #[must_use]
@@ -3176,9 +3199,46 @@ impl Dictionary {
         supported
     }
 
+    // A question particle should not bring back discarded segmentations
+    // of the verb (さ + 割れる + のか). Keep literal input, other exact
+    // entries and the winner. User choices are merged separately.
+    fn prune_split_question(&self, reading: &str, candidates: &mut Vec<Candidate>) {
+        let Some(verb) = reading
+            .strip_suffix("のか")
+            .or_else(|| reading.strip_suffix('か'))
+        else {
+            return;
+        };
+        let Some(stem) = verb.strip_suffix('る') else {
+            return;
+        };
+        let Some(word) = self.potential_stem(stem) else {
+            return;
+        };
+        let ending = &reading[stem.len()..];
+        if candidates
+            .first()
+            .is_none_or(|c| c.surface.strip_suffix(ending) != Some(word))
+        {
+            return;
+        }
+        let particle = &reading[verb.len()..];
+        candidates.retain(|c| {
+            let s = c.surface.as_str();
+            s.strip_suffix(ending) == Some(word)
+                || s == reading
+                || self.has_exact_entry(reading, s)
+                || s.strip_suffix(particle)
+                    .is_some_and(|head| self.has_exact_entry(verb, head))
+        });
+    }
+
     /// Filter only the Space menu. The conversion lattice stays intact for
     /// longer input. Whole words and inflections such as 書い + た survive.
     pub fn prune_short_menu(&self, reading: &str, candidates: &mut Vec<Candidate>) {
+        if reading.ends_with('か') {
+            self.prune_split_question(reading, candidates);
+        }
         if self.bundled.is_none()
             || !(2 * 'あ'.len_utf8()..=5 * 'あ'.len_utf8()).contains(&reading.len())
             || !reading
@@ -9412,6 +9472,24 @@ mod tests {
         numeric_start_states, orthographic_long_vowel_variants, synthetic_entries_by_start,
         trailing_numeric_surface,
     };
+
+    #[test]
+    fn potential_forms_are_dictionary_verbs_and_keep_existing_readings() {
+        let d = Dictionary::bundled();
+        for &(stem, word) in super::potential::STEMS {
+            assert_eq!(d.potential_stem(stem), Some(word));
+            let reading = format!("{stem}る");
+            let surface = format!("{word}る");
+            assert!(d.ends_completion_verb(&reading, &surface), "{reading}");
+            assert!(
+                d.readings_for_surface(&surface).contains(&reading),
+                "{surface}"
+            );
+        }
+        assert_eq!(d.readings_for_surface("触れる"), ["ふれる", "さわれる"]);
+        assert_eq!(Dictionary::new(vec![]).potential_stem("さわれ"), None);
+        assert_eq!(d.potential_stem("おわれ"), None);
+    }
 
     #[test]
     fn verb_auxiliary_recall_uses_pos_deduplicates_and_bounds_inputs() {

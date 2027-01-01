@@ -2,7 +2,7 @@
 
 - 調査日: 2026-07-19
 - 初期実装: macOS
-- 技術スパイク中: Windows。将来対応: Linux
+- 将来対応: Linux
 - 優先事項: **軽量で、インストール後すぐ使え、入力内容を外部へ送信しないこと**
 
 ## 1. 結論
@@ -10,7 +10,7 @@
 このIMEは、次の方針で進めるのがよい。
 
 1. **変換エンジンは最初からRustで実装する。**
-2. **macOSはSwift + InputMethodKit、WindowsはTSFの薄いネイティブアダプターとし、変換コアを共有する。**
+2. **macOSではSwiftとInputMethodKitを使い、変換コアをOSから分離する。**
 3. **通常のローマ字入力・かな漢字変換を採用し、SKK固有の入力操作をユーザーへ要求しない。**
 4. **初期版はニューラルモデル、クラウド変換、形態素解析器一式を搭載しない。**
 5. **コンパクトな辞書、unigram/bigram、ラティス、Viterbi探索で文節変換する。**
@@ -75,39 +75,9 @@ macOSで完全なゼロクリック有効化を目標にするのは現実的で
 
 > 入力ソースに「IME名」を追加してください。
 
-### 3.2 Windows: Text Services Framework（技術スパイク中）
+### 3.2 Linuxは初期リリースから外す
 
-2026-08-02にWindows向けの技術スパイクを開始した。`platforms/windows/native`に、`ITfTextInputProcessorEx`、キーストロークsink、composition、同期edit session、COM/language profile/category登録、`InstallLayoutOrTip`による有効化ヘルパーを実装し、既存RustコアとはJSONを介さない型付きC ABIで接続した。x64/x86のMSVCビルドとDLL export検証もWindows CIへ追加している。候補のsurface循環に加えて、`ITfCandidateListUIElement`で候補・選択・ページ更新をUILess consumerへ公開し、`ITfCandidateListUIElementBehavior`と`ITfIntegratableCandidateListUIElement`でアプリ側からの選択・確定・中止・Search boxキー操作を同じ同期edit sessionへ戻す。`ITfFunctionProvider`/`ITfFnSearchCandidateProvider`は通常compositionを変更しないread-only C ABIから最大20件の変換候補を取得し、重複・prefix overlapを除外して、選択結果だけをローカル履歴へ戻す。TSFがservice側UIを要求した場合は、非activate型の通常desktop候補popupをcomposition位置へ表示し、1–9キー、mouse選択、double-click確定を扱う。popupは`EVENT_OBJECT_IME_SHOW/HIDE/CHANGE`に加え、`IME_Candidate_Window`のUI Automation list、候補名、単一選択、MenuOpened/MenuClosed/SelectionItemイベントを公開する。`SlimeSettings.exe`はライブ変換、履歴利用・学習、分野別辞書、日付形式をversion付き設定へ原子的に保存し、各text serviceはdirectory changeのoverlapped eventだけを入力経路でpollして、composition外で再読み込みする。TSFの`ITfFnConfigure`からも起動でき、secure activationではprivate modeを強制する。x64/x86 payloadを内包し、登録失敗時にrollbackするoffline NSIS installerとunsigned CI artifactまで実装した。各PEとinstallerの署名、Windows実機でのinstall/update/uninstall、popup配置・Search・Narrator・設定伝播・入力・互換性試験はまだ未完了であり、配布可能なWindows IMEではない。
-
-新規のWindows IMEは[Text Services Framework (TSF)](https://learn.microsoft.com/en-us/windows/win32/tsf/text-services-framework)で実装する。Microsoftの[カスタムIME要件](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editor-requirements)は、IMM32方式ではなくTSFを使用するよう求めている。
-
-実装上の要点:
-
-- TSFからロードされるin-process COM DLLとして実装する。
-- `ITfTextInputProcessor(Ex)`、キーストロークsink、composition、edit session、display attributes、候補UIを段階的に実装する。
-- UILessモード、Windows Search、UWP/packaged app、通常のWin32アプリを別々に検証する。
-- OSやホストアプリと同じプロセスへロードされるため、panic、例外、重いI/O、ネットワーク処理を入力コールバック内で実行しない。
-- 将来のWindows初期版では、x64 Windows上の32-bitアプリも対象にするため、x64 DLLとx86 DLLを用意する。ARM64はその後の追加候補とする。
-
-配布上の要点:
-
-- TSFの[Text Service Registration](https://learn.microsoft.com/en-us/windows/win32/tsf/text-service-registration)に従い、COM、言語プロファイル、カテゴリを登録する。
-- DLLとインストーラーをデジタル署名する。Microsoftも[サードパーティIMEにデジタル署名を要求](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editors)している。
-- レジストリを直接編集して既定IMEにしない。
-- 公式要件にある`InstallLayoutOrTip`をインストーラーから呼び、ユーザーの有効な入力メソッドへ追加する。これにより、再起動や設定画面での手動追加を避けられる。
-- インストール後はWin+Spaceで選択できる状態を完成条件とする。既定IMEを勝手に変更しない。
-
-Microsoftの[SampleIME](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/IME/cpp/SampleIME)はC++中心で、将来TSFの実装面を確認する基準になる。着手時は次の順序で判断する。
-
-1. 最初の実動スパイクは公式サンプルに近い薄いC++ shellで行う。
-2. RustコアをC ABIで呼び出し、実アプリ互換性を先に確立する。
-3. `windows` crateで同等のCOM DLLを安全に構築できると確認できた場合だけ、shellをRustへ移す。
-
-Microsoft公式の[`windows-rs`](https://github.com/microsoft/windows-rs)はCOMを含むWindows APIをRustから呼べる。TSFの[`ITfTextInputProcessor`](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/TextServices/struct.ITfTextInputProcessor.html)も生成済みだが、「APIを呼べる」ことと「プロダクション品質のIME DLL、登録、アンロード、複数bitnessを完成できる」ことは別問題である。
-
-### 3.3 Linuxは初期リリースから外す
-
-LinuxはIBus、Fcitx 5、Wayland、X11、デスクトップ環境ごとの差が大きい。現在はmacOSだけを実装し、将来Windows、その後Linuxへ広げられるようRustコアのAPIをOS非依存に保つ。
+LinuxはIBus、Fcitx 5、Wayland、X11、デスクトップ環境ごとの差が大きい。現在はmacOSだけを実装し、将来Linuxへ広げられるようRustコアのAPIをOS非依存に保つ。
 
 Linux対応時は、独自にWayland/XIMを直接抱えるより、最初にIBusエンジンを実装し、その後Fcitx 5を評価する。現在の[IBus](https://github.com/ibus/ibus)はLinux向け入力フレームワークとして稼働している。
 
@@ -204,12 +174,10 @@ SKK辞書の公式配布ページにはS/M/ML/Lの段階がある。2026-07-19�
 
 特に確認が必要な点:
 
-- Windowsで完全なTSF text service DLLとインストール登録まで提供するか
-- `SendInput`やIMM32 fallbackに依存せず、TSF compositionとして全アプリで動作するか
 - macOSでInputMethod bundle、`IMKServer`、`IMKInputController`のライフサイクルをどこまで担うか
 - 署名、公証、x86/x64、アンインストール、OS更新への追従
 
-共通抽象は参考にできるが、初期製品の基盤として依存するには実アプリでの検証が不足している。macOSではInputMethodKitを直接使い、Windows部分の採用判断はWindows対応へ着手するときにsmoke testを作ってから行う。
+共通抽象は参考にできるが、初期製品の基盤として依存するには実アプリでの検証が不足している。macOSではInputMethodKitを直接使う。
 
 ## 5. 論文・技術資料から得られる設計判断
 
@@ -260,7 +228,6 @@ SKK辞書の公式配布ページにはS/M/ML/Lの段階がある。2026-07-19�
 
 - モデル単体で初期インストール予算を消費する
 - キー入力ごとの推論がCPU/GPU、電力、端末差の影響を受ける
-- WindowsとmacOSで推論バックエンドの差が増える
 - 辞書変換だけでもフォールバックとして必要
 
 将来導入する場合は、既定エンジンを置き換えず、統計エンジンが生成したN-bestの**任意ダウンロード式リスコアラー**にする。
@@ -436,7 +403,6 @@ IMEはパスワードや個人情報を扱い得る。macSKKも[README](https://
 - 学習データはローカル保存
 - secure input/password fieldでは候補・学習・ログを無効化
 - Rust FFI境界でpanicを越境させない
-- Windows DLLの`DllMain`で重い初期化をしない
 - 辞書ファイルは署名/ハッシュを検証し、壊れていればかな入力へ安全にfallbackする
 
 ## 8. 推奨アーキテクチャ
@@ -452,8 +418,7 @@ IME workspace
 │   ├── slime-ffi/           # C ABI、panic隔離、UTF-8境界
 │   └── slime-tools/         # 辞書compiler、評価CLI
 ├── platforms/
-│   ├── macos/             # Swift + InputMethodKit
-│   └── windows/           # TSF COM DLL + 登録helper + NSIS installer
+│   └── macos/             # Swift + InputMethodKit
 ├── data/
 │   ├── source/            # ライセンス追跡可能な辞書ソース
 │   ├── generated/         # ビルド生成物。原則git管理しない
@@ -536,23 +501,6 @@ Rustコアの責務:
 - ログアウトが必要な場合だけ、その理由と保存前の注意を表示する。
 - アップデートで入力ソース登録やユーザー辞書を壊さない。
 
-### 9.2 Windows（技術スパイク中）
-
-理想フロー:
-
-1. 署名済みインストーラーを開く。
-2. インストールする。
-3. インストーラーがTSF profileを登録し、`InstallLayoutOrTip`で有効化する。
-4. Win+Spaceで「IME名」を選び、入力する。
-
-設計上の約束:
-
-- 再起動を要求しないことを目標とする。
-- 手作業の`regsvr32`を要求しない。
-- per-machine installとして管理者権限を要求する。
-- x64/x86 DLLを同じインストーラーで正しく配置・登録する。
-- uninstall時にlanguage profile、category、COM登録を確実に削除する。
-
 ## 10. テスト・評価計画
 
 ### 10.1 Rustコア
@@ -575,18 +523,9 @@ macOS:
 - Secure Inputとパスワード欄
 - Apple Silicon / Intel
 
-Windows（技術スパイク中）:
-
-- 以下はWindows実機で実施し、macOS MVPの完成条件には含めない
-- Notepad、Word、Edge、Chrome、VS Code、Windows Terminal、JetBrains IDE
-- Win32、UWP/packaged app、Electron、Java
-- x64アプリと32-bitアプリ
-- UILess mode、DPI、複数モニター
-- install/update/uninstall後のTSF登録
-
 ### 10.3 導入テスト
 
-現在はクリーンなmacOS VMで、次をリリースごとに録画・計測する。Windows対応へ着手した段階で同じ試験をWindows VMにも適用する。
+現在はクリーンなmacOS VMで、次をリリースごとに録画・計測する。
 
 - ダウンロードから最初の「日本語」確定までの時間
 - クリック数
@@ -632,30 +571,13 @@ Windows（技術スパイク中）:
 - cold start、RSS、latencyの最適化
 - Linux IBus frontendの再評価
 
-### Future W: Windows MVP（技術スパイク着手済み）
-
-- Rustコアと辞書形式を変更せず、型付きC ABIでTSFへ接続（完了）
-- TSF COM DLL、composition、edit session（実装済み、Windows実機検証は未完了）
-- x64/x86 TSF DLL（MSVC CI追加済み、Windows実機検証は未完了）
-- `InstallLayoutOrTip`によるprofileの有効化・無効化helper（実装済み、Windows実機検証は未完了）
-- `ITfCandidateListUIElement`によるUILess候補data（実装済み、Windows実機検証は未完了）
-- `ITfCandidateListUIElementBehavior`と`ITfIntegratableCandidateListUIElement`によるUILess操作（実装済み、Windows実機検証は未完了）
-- 通常desktop候補popup、1–9キー、mouse選択（実装済み、Windows実機検証は未完了）
-- `ITfFnSearchCandidateProvider`による独立Search候補（実装済み、Windows実機検証は未完了）
-- popupのUI Automation/Narrator対応（実装済み、Windows実機検証は未完了）
-- 永続設定、設定UI、`ITfFnConfigure`、実行中の非同期変更検知（実装済み、Windows実機検証は未完了）
-- x64/x86を同梱するoffline NSIS installer、silent install、登録rollback（unsigned artifact生成まで完了、Windows実機検証は未完了）
-- 各PEとinstallerのAuthenticode署名
-- クリーン環境の導入テスト
-
 ## 12. 直近で確定すべき未解決事項
 
 1. **辞書ライセンス**: IPAdic/UniDic/SKK/Mozc由来データのどれを採用し、生成物をどのライセンスで配布できるか。
 2. **最低macOS**: macOS 13以降を仮置きし、利用者範囲とテストコストで確定する。
-3. **Windows shellの言語**: COM/TSF境界は公式サンプルと照合しやすいC++、変換処理は既存Rustコアとし、型付きC ABIで分離した。全面`windows-rs`化は、実機計測で明確な保守性・安全性の改善が確認できない限り行わない。
-4. **辞書サイズ予算**: 圧縮後8 MBを仮上限にし、変換品質とのPareto曲線を測る。
-5. **ライセンス方針**: コアをMIT/Apache-2.0にするか、辞書由来条件を含めGPL系にするか。
-6. **製品名とbundle/profile ID**: インストール・更新互換性に直結するため、実装初期に固定する。
+3. **辞書サイズ予算**: 圧縮後8 MBを仮上限にし、変換品質とのPareto曲線を測る。
+4. **ライセンス方針**: コアをMIT/Apache-2.0にするか、辞書由来条件を含めGPL系にするか。
+5. **製品名とbundle/profile ID**: インストール・更新互換性に直結するため、実装初期に固定する。
 
 ## 13. 採用判断のまとめ
 
@@ -663,7 +585,6 @@ Windows（技術スパイク中）:
 
 - Rust共通コア
 - Swift + InputMethodKit adapter
-- 将来のTSF adapterを妨げないC ABI
 - 通常のローマ字入力
 - trie + unigram/bigram + Viterbi
 - bundled offline dictionary
@@ -672,8 +593,6 @@ Windows（技術スパイク中）:
 
 ### 保留
 
-- Windows adapterの全面Rust化
-- Windows実装の着手時期
 - 商用可能な複数domain corpusを確保した後のcontext/class bigram（UD GSD exactは同一domain +6.81ptだが汎化なし、JWTD+GSD固定合成もGSD test +1.24ptに対しAJIMEE -3.0ptでNo-Go）
 - Linux IBus
 - optional neural N-best rescoring
@@ -699,11 +618,6 @@ Windows（技術スパイク中）:
 - Apple: [IMKInputController](https://developer.apple.com/documentation/inputmethodkit/imkinputcontroller?language=objc)
 - Apple: [Macの入力ソース設定](https://support.apple.com/ja-jp/guide/mac-help/mchl84525d76/mac)
 - Apple: [Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
-- Microsoft: [Custom IME requirements](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editor-requirements)
-- Microsoft: [Text Services Framework](https://learn.microsoft.com/en-us/windows/win32/tsf/text-services-framework)
-- Microsoft: [Text Service Registration](https://learn.microsoft.com/en-us/windows/win32/tsf/text-service-registration)
-- Microsoft: [Input Method Editors](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editors)
-- Microsoft: [windows-rs](https://github.com/microsoft/windows-rs)
 
 ### 実装
 
@@ -732,5 +646,5 @@ Windows（技術スパイク中）:
 - 配布物サイズは2026-07-19時点の公開release assetであり、将来変わる。
 - 配布物サイズからRSS、起動時間、変換速度は推定していない。
 - 論文間でデータセット、正解定義、入力単位が異なるため、精度数値を横並びにはしていない。
-- macOSの実アプリ互換性、署名済みinstaller、更新・削除は未実装であり、Phase 0以降で実機確認が必要である。Windowsはunsigned offline installerのartifact生成までで、署名、実機互換性、install/update/uninstallは別途検証する。
+- macOSの実アプリ互換性、署名済みinstaller、更新・削除は未実装であり、Phase 0以降で実機確認が必要である。
 - 辞書ライセンスの記述は技術調査であり、最終的な法的判断ではない。

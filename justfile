@@ -126,10 +126,6 @@ verify-macos: build-macos
 # macOS版をまとめて検証する
 check-macos: check test-macos verify-macos
 
-# Windows TSFアダプターをx64/x86向けに型検査する
-check-windows:
-    scripts/check-windows.sh
-
 # Slime専用Landingを生成し、価格・trial・ホスト境界を検証する
 check-landing:
     cd landing && pnpm build && pnpm check

@@ -79,7 +79,7 @@ AJIMEEはtop-1を維持しながら正解候補の平均順位とMinCERが改善
 
 ### 2026-08-09 編集位置の右文脈
 
-[ATOKの公式説明](https://atok.com/info/features/engine.html)は、直前の確定語を機械的に優先するのではなく、日本語として自然な文章を優先する方針を示す。[azooKey/Zenz v3のprompt実装](https://github.com/azooKey/AzooKeyKanaKanjiConverter/blob/93766c46e31fa6a18b7ced49dab31337780f6f45/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzPromptBuilder.swift)は、左文脈とは別の`U+EE07`タグでカーソル後方の右文脈を最大40文字渡す。Slimeも文章途中の編集時だけ、macOS/Windowsアダプターがカーソル両側の文書を取得し、ローカルモデルへ左末尾40文字・右先頭40文字を渡す。文書内容は保存せず、private modeでは両側とも破棄する。通常の文末入力では右文脈が空なので従来promptと順位を変えない。
+[ATOKの公式説明](https://atok.com/info/features/engine.html)は、直前の確定語を機械的に優先するのではなく、日本語として自然な文章を優先する方針を示す。[azooKey/Zenz v3のprompt実装](https://github.com/azooKey/AzooKeyKanaKanjiConverter/blob/93766c46e31fa6a18b7ced49dab31337780f6f45/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/ZenzPromptBuilder.swift)は、左文脈とは別の`U+EE07`タグでカーソル後方の右文脈を最大40文字渡す。Slimeも文章途中の編集時だけ、macOSアダプターがカーソル両側の文書を取得し、ローカルモデルへ左末尾40文字・右先頭40文字を渡す。文書内容は保存せず、private modeでは両側とも破棄する。通常の文末入力では右文脈が空なので従来promptと順位を変えない。
 
 UD Japanese GSDの各曖昧語について、同じ候補集合・候補数・lambda 0.7・EOS除外scoreを固定し、元文の対象語より後ろを`right_context_text`として追加した。GSD devで右文脈ありの場合だけ最小score差0.1を採用する条件を凍結し、その後testを一度だけ確認した。
 
@@ -2579,7 +2579,7 @@ PUDでは16.96→17.14秒で、追加処理は明示的な高精度profileの短
 
 辞書に完全一致しないローマ字入力では、従来は入力ミス訂正候補を最大3件、通常変換候補より
 前へ追加していた。訂正候補を自動確定しなくても、未知語や固有名詞を入力すると通常候補への移動を
-妨げるため、入力ミス訂正をmacOS・Windowsとも既定オフの明示設定へ変更した。
+妨げるため、入力ミス訂正をmacOSで既定オフの明示設定へ変更した。
 
 既定状態では訂正探索を実行せず、候補表示と変換順位を通常経路のまま維持する。設定で有効にした
 場合だけ従来の訂正生成、訂正理由表示、訂正後の読みを使った学習を行う。旧C ABIは既定オフを保ち、

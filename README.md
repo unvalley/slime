@@ -1,10 +1,11 @@
+## Slime
 <img src="assets/mascot.svg" alt="Slime" width="80">
 
-Slimeは無料のMac向け日本語IMEです。ライブ変換、入力補完、履歴の学習はすべてMac上で処理します。
+A free Japanese IME for Mac users. Live conversion, completion, everything done in local.
 
-## インストール
+## Install
 
-Appleシリコン搭載のMac（macOS 13以降）に、[Homebrew](https://brew.sh/ja/) で高精度モデル版をインストールできます。
+Appleシリコン搭載のMac（macOS 13以降）に、[Homebrew](https://brew.sh/ja/) でインストールできます。
 
 ```sh
 brew install --cask unvalley/tap/slime

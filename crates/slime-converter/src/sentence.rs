@@ -141,11 +141,12 @@ impl Dictionary {
         let mut numeric = numeric_start_states(reading, &synth);
         let mut cols: Vec<Column> = (0..=reading.len()).map(|_| Column::default()).collect();
         cols[0].states.push((BOS_EOS_POS_ID, 0));
-        let mut cache = Vec::new();
+        // One DP column per UTF-8 boundary. A collision simply recomputes
+        // the minimum for that POS. The byte offset invalidates stale costs.
+        let mut cache = [(usize::MAX, 0_u16, 0_i32); 128];
         let mut words = Vec::new();
         let pronunciation = reading.contains('ー');
         for (start, ch) in reading.char_indices() {
-            cache.clear();
             let (before, after) = cols.split_at_mut(start + 1);
             words.clear();
             self.for_each_prefix_guarding_numeric_starts(reading, start, &mut numeric, |n, w| {
@@ -175,15 +176,15 @@ impl Dictionary {
                 },
             ));
             for &(len, word) in &words {
-                let cost = if let Some(&(_, v)) = cache.iter().find(|&&(id, _)| id == word.left_id)
-                {
-                    v
-                } else {
-                    let v = before[start].cost(word.left_id, matrix);
-                    cache.push((word.left_id, v));
-                    v
-                };
-                let best = cost.saturating_add(word.word_cost);
+                let slot = &mut cache[usize::from(word.left_id) % 128];
+                if slot.0 != start || slot.1 != word.left_id {
+                    *slot = (
+                        start,
+                        word.left_id,
+                        before[start].cost(word.left_id, matrix),
+                    );
+                }
+                let best = slot.2.saturating_add(word.word_cost);
                 let col = &mut after[len - 1];
                 if let Some((_, c)) = col.states.iter_mut().find(|(id, _)| *id == word.right_id) {
                     *c = (*c).min(best);

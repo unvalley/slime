@@ -125,6 +125,7 @@ pub struct DictionaryLayer {
     name: DictionaryText,
     entries: Arc<[DictionaryEntry]>,
     word_prefixes: Arc<HashSet<DictionaryText>>,
+    reading_filter: Arc<[u64; 32]>,
     max_reading_bytes: usize,
 }
 
@@ -136,6 +137,11 @@ impl DictionaryLayer {
         mut entries: Vec<DictionaryEntry>,
     ) -> Self {
         sort_entries(&mut entries);
+        let mut reading_filter = [0_u64; 32];
+        for entry in &entries {
+            let (slot, bit) = reading_bit(&entry.reading);
+            reading_filter[slot] |= bit;
+        }
         let word_prefixes = entries
             .iter()
             .flat_map(|entry| {
@@ -153,6 +159,7 @@ impl DictionaryLayer {
             name: name.into(),
             entries: entries.into(),
             word_prefixes: Arc::new(word_prefixes),
+            reading_filter: Arc::new(reading_filter),
             max_reading_bytes,
         }
     }
@@ -7406,20 +7413,40 @@ impl Dictionary {
     }
 }
 
+// Most substring probes miss all supplemental dictionaries. Use a small
+// membership filter before touching their sorted strings. Collisions only
+// trigger a normal lookup, never a match or a change in candidate order.
+#[inline]
+fn reading_bit(reading: &str) -> (usize, u64) {
+    let bytes = reading.as_bytes();
+    let mut key = reading.len();
+    for &byte in bytes.iter().take(6) {
+        key = key.wrapping_mul(257).wrapping_add(usize::from(byte));
+    }
+    let hash = key.wrapping_mul(0x9e37_79b1) >> 21;
+    ((hash >> 6) & 31, 1 << (hash & 63))
+}
+
 fn exact_entries_in_layer<'a>(
     layer: &'a DictionaryLayer,
     reading: &str,
 ) -> std::slice::Iter<'a, DictionaryEntry> {
     if reading.len() > layer.max_reading_bytes {
-        return layer.entries[0..0].iter();
+        return [].iter();
+    }
+    let (slot, bit) = reading_bit(reading);
+    if layer.reading_filter[slot] & bit == 0 {
+        return [].iter();
     }
     let start = layer
         .entries
         .partition_point(|entry| entry.reading.as_str() < reading);
-    let end = layer
-        .entries
-        .partition_point(|entry| entry.reading.as_str() <= reading);
-    layer.entries[start..end].iter()
+    let tail = &layer.entries[start..];
+    let count = tail
+        .iter()
+        .take_while(|entry| entry.reading.as_str() == reading)
+        .count();
+    tail[..count].iter()
 }
 
 fn sort_entries(entries: &mut [DictionaryEntry]) {
@@ -13200,6 +13227,30 @@ mod tests {
             assert!(!dictionary.has_word_completion(prefix), "{prefix}");
         }
         assert!(!dictionary.has_exact_entry("ぬぬぬぬ", "試験"));
+    }
+
+    #[test]
+    fn layer_filter_preserves_duplicate_readings_and_rejects_collisions() {
+        let layer = DictionaryLayer::new(
+            "test",
+            "test",
+            vec![
+                DictionaryEntry::new("てすと", "試験", 100),
+                DictionaryEntry::new("てすと", "テスト", 50),
+                DictionaryEntry::new("a", "A", 1),
+                DictionaryEntry::new("🦀", "蟹", 1),
+            ],
+        );
+        assert_eq!(super::reading_bit("てすと"), super::reading_bit("てすた"));
+        for reading in ["", "a", "🦀", "てすた", "てすと", "てすとする"] {
+            let filtered = super::exact_entries_in_layer(&layer, reading);
+            assert!(
+                filtered.eq(layer
+                    .entries
+                    .iter()
+                    .filter(|e| e.reading.as_str() == reading))
+            );
+        }
     }
 
     #[test]

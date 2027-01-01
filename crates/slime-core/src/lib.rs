@@ -23629,10 +23629,10 @@ mod tests {
             type_text(&mut engine, "kana");
             engine.set_preferences(normal);
             engine.handle(InputEvent::Backspace);
-            assert!(!engine.preedit().is_empty());
+            assert_ne!(engine.preedit(), "");
             assert!(engine.is_private());
             engine.handle(InputEvent::Backspace);
-            assert!(engine.preedit().is_empty());
+            assert_eq!(engine.preedit(), "");
             assert!(!engine.is_private());
         }
     }

@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/slime-dark.png">
-  <img alt="Slime" src="docs/brand/slime.png" width="100%">
-</picture>
+<img src="assets/mascot.svg" alt="Slime" width="80">
 
 Slimeは無料のMac向け日本語IMEです。ライブ変換、入力補完、履歴の学習はすべてMac上で処理します。
 

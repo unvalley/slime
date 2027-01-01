@@ -1,0 +1,7 @@
+#paper { fill: #111310; }
+#type { fill: #f7f8f4; stroke: #f7f8f4; }
+#cursor { fill: #bdfa32; }
+#dots circle { fill: #d7e9c6; }
+#core { stop-color: #bcff21; }
+#glow { stop-color: #8dc508; }
+#edge { stop-color: #98cf36; }

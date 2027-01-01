@@ -6,6 +6,8 @@
     <string>Slime</string>
     <key>CFBundleExecutable</key>
     <string>Slime</string>
+    <key>CFBundleIconFile</key>
+    <string>Slime.icns</string>
     <key>CFBundleIdentifier</key>
     <string>com.unvalley.inputmethod.Slime</string>
     <key>CFBundleName</key>

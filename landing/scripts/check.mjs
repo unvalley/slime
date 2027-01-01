@@ -11,6 +11,7 @@ const productionCheckoutURL =
   "https://buy.polar.sh/polar_cl_asAsYJgLTkAhiius7JmEbgTIPRpEb4r4H8Unz2x9us2";
 
 const checks = [
+  [readFileSync(resolve(root, "dist/favicon.svg")).equals(readFileSync(resolve(root, "../assets/mark.svg"))), "Slime favicon"],
   [index.includes("14日間の無料トライアル"), "14-day trial copy"],
   [index.includes("月額200円"), "monthly 200 JPY copy"],
   [index.includes(`href="${productionCheckoutURL}"`) && !index.includes("__SLIME_POLAR_CHECKOUT_URL__"), "production checkout URL"],

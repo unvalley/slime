@@ -1,4 +1,7 @@
-# Slime
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/slime-dark.png">
+  <img alt="Slime" src="docs/brand/slime.png" width="100%">
+</picture>
 
 Slimeは無料のMac向け日本語IMEです。ライブ変換、入力補完、履歴の学習はすべてMac上で処理します。
 
@@ -19,7 +22,7 @@ brew install --cask unvalley/tap/slime
 更新は `brew upgrade --cask unvalley/tap/slime` を実行し、ログインし直します。
 削除は入力ソースから外してから `brew uninstall --cask unvalley/tap/slime` を実行します。
 
-[標準辞書版をソースからビルドする手順](https://github.com/unvalley/homebrew-tap#slime-source)
+[標準辞書版をソースからビルドする手順](https://github.com/unvalley/homebrew-tap#slime-source) · [ロゴとアイコン](docs/brand/)
 
 ## ライセンス
 

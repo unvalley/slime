@@ -206,7 +206,10 @@ if [[ -n "$neural_model" ]]; then
     cp "$workspace_dir/scripts/ime-comparison/live-model/NOTICE.txt" "$resources_dir/SlimeLiveModel-NOTICE.txt"
   fi
 fi
-swift "$workspace_dir/platforms/macos/GenerateIcon.swift" "$resources_dir/InputMethodIcon.tiff"
+iconset="$workspace_dir/target/macos/Slime.iconset"
+swift "$workspace_dir/platforms/macos/GenerateIcon.swift" \
+  "$workspace_dir/assets" "$resources_dir/InputMethodIcon.tiff" "$iconset"
+iconutil -c icns "$iconset" -o "$resources_dir/Slime.icns"
 for localization_dir in "$workspace_dir"/platforms/macos/Resources/*.lproj; do
   cp -R "$localization_dir" "$resources_dir/"
 done

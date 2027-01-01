@@ -7,7 +7,9 @@ executable="$bundle_dir/Contents/MacOS/Slime"
 
 test -x "$executable"
 test -f "$bundle_dir/Contents/Frameworks/libslime_ffi.dylib"
-test -f "$bundle_dir/Contents/Resources/InputMethodIcon.tiff"
+test -s "$bundle_dir/Contents/Resources/InputMethodIcon.tiff"
+test "$(plutil -extract CFBundleIconFile raw "$bundle_dir/Contents/Info.plist")" = Slime.icns
+test -s "$bundle_dir/Contents/Resources/Slime.icns"
 test -f "$bundle_dir/Contents/Resources/MOZC_DICTIONARY_LICENSE.txt"
 test -f "$bundle_dir/Contents/Resources/LICENSE.txt"
 test -f "$bundle_dir/Contents/Resources/English.lproj/InfoPlist.strings"

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="470" viewBox="0 0 1600 470" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <title>Slime</title>
+  <defs>
+    <radialGradient id="contact">
+      <stop id="core" stop-color="#30380b" stop-opacity=".35"/>
+      <stop id="glow" offset=".58" stop-color="#657e12" stop-opacity=".19"/>
+      <stop id="edge" offset="1" stop-color="#7c9a27" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="13" cy="13" r="1.36" fill="#484e40" opacity=".17"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white"/>
+      <stop offset=".31" stop-color="white" stop-opacity="0"/>
+      <stop offset=".69" stop-color="white" stop-opacity="0"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="edges"><rect width="1600" height="470" fill="url(#fade)"/></mask>
+  </defs>
+  <rect id="paper" width="1600" height="470" rx="32" fill="#f7f8f4"/>
+  <rect width="1600" height="470" rx="32" fill="url(#dots)" mask="url(#edges)"/>
+  <ellipse cx="385" cy="357" rx="216" ry="30" fill="url(#contact)"/>
+  <image xlink:href="mascot.png" x="204" y="52" width="366" height="366"/>
+  <g id="type" transform="translate(616 131) scale(.95)" fill="#141613" stroke="#141613" stroke-width="3" stroke-linejoin="round">
+    <path d="M 174 67 C 172 24 142 1 90 1 C 39 1 6 27 6 66 C 6 106 32 120 72 130 L 104 138 C 122 143 129 148 129 158 C 129 171 117 179 93 179 C 68 179 55 169 53 149 L 0 149 C 2 195 35 220 92 220 C 148 220 183 195 183 153 C 183 116 160 99 117 89 L 81 80 C 65 76 59 71 59 62 C 59 51 70 42 90 42 C 111 42 121 51 123 67 Z"/>
+    <rect x="197" y="3" width="50" height="213" rx="5"/>
+    <circle cx="293" cy="26" r="27"/>
+    <rect x="268" y="66" width="50" height="150" rx="5"/>
+    <path d="M338 216 V66 H386 V86 C396 70 412 62 432 62 Q467 62 479 91 C489 73 507 62 532 62 C566 62 586 84 586 121 V216 H536 V130 Q536 104 513 104 C497 104 488 115 488 132 V216 H438 V130 Q438 104 415 104 C399 104 388 115 388 132 V216 Z"/>
+    <path fill-rule="evenodd" d="M760 153 H651 C653 174 666 184 685 184 Q706 184 713 170 H759 C751 201 724 220 683 220 C632 220 600 190 600 141 C600 94 634 62 681 62 C730 62 760 94 760 144 Z M651 124 H710 C708 107 697 97 681 97 C666 97 654 107 651 124 Z"/>
+  </g>
+  <rect id="cursor" x="1374" y="118" width="11" height="234" rx="5.5" fill="#93d406"/>
+</svg>

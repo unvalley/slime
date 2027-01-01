@@ -802,6 +802,15 @@ enum AdapterTests {
             [UserDictionaryEntry(reading: "ほげ", surface: "HOGE")],
             replacing: nil
         )
+        let attributes = try FileManager.default.attributesOfItem(atPath: store.dictionaryURL.path)
+        try expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+                   "dictionary contents must be owner-only")
+        try FileManager.default.createSymbolicLink(at: store.historyURL, withDestinationURL: store.dictionaryURL)
+        do {
+            _ = try store.loadHistory()
+            try expect(false, "settings must reject linked history")
+        } catch is POSIXError {}
+        try FileManager.default.removeItem(at: store.historyURL)
         let loaded = try store.loadDictionary()
         try expect(loaded.entries.map(\.surface) == ["HOGE"], "saved dictionary should reload")
         try expect(

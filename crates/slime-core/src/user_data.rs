@@ -1,6 +1,8 @@
 use std::cmp::Reverse;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1166,7 +1168,11 @@ fn atomic_replace_if_unchanged(
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    fs::create_dir_all(parent)?;
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.recursive(true).create(parent)?;
+    validate_directory(parent)?;
 
     let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
@@ -1174,10 +1180,10 @@ fn atomic_replace_if_unchanged(
         .and_then(|name| name.to_str())
         .unwrap_or("user-data");
     let temporary = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.write(true).create_new(true).open(&temporary)?;
     if let Err(error) = file.write_all(proposed).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&temporary);
@@ -1185,9 +1191,10 @@ fn atomic_replace_if_unchanged(
     }
     drop(file);
 
-    if read_optional(path)?.as_deref() != base {
+    let current = read_optional(path);
+    if !matches!(&current, Ok(bytes) if bytes.as_deref() == base) {
         fs::remove_file(&temporary)?;
-        return Ok(false);
+        return current.map(|_| false);
     }
 
     if let Err(error) = fs::rename(&temporary, path) {
@@ -1197,8 +1204,41 @@ fn atomic_replace_if_unchanged(
     Ok(true)
 }
 
+fn validate_directory(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other("expected a user data directory"));
+    }
+    Ok(())
+}
+
+// Inspect the open file, cap the actual read even if the file grows, and
+// never wait for a writer on a named pipe in the input event loop.
+pub(crate) fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        validate_directory(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.read(true).open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    if metadata.nlink() != 1 {
+        return Err(io::Error::other("unexpected file link count"));
+    }
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(io::Error::other("expected a bounded regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("file exceeds the byte limit"));
+    }
+    Ok(bytes)
+}
+
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match read_regular(path, 32 * 1024 * 1024) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -1214,6 +1254,33 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn user_data_is_owner_only_bounded_and_does_not_follow_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = test_directory("owner-only");
+        let directory = root.join("private");
+        let file = directory.join(HISTORY_FILE);
+        assert!(atomic_replace_if_unchanged(&file, None, b"old").unwrap());
+        assert_eq!(
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+        assert!(super::read_regular(&file, 2).is_err());
+        let link = directory.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(super::read_optional(&link).is_err());
+        assert!(atomic_replace_if_unchanged(&link, None, b"new").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        symlink(&directory, root.join("alias")).unwrap();
+        assert!(super::read_optional(&root.join("alias").join(HISTORY_FILE)).is_err());
+        fs::hard_link(&file, root.join("copy")).unwrap();
+        assert!(super::read_optional(&file).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn boundary_scope_protection_respects_registration_and_history_settings() {

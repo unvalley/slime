@@ -630,7 +630,8 @@ fn load_pack(path: &Path, trust: &DictionaryPackTrust) -> Result<DictionaryPack,
             "dictionary pack exceeds the {MAX_PACK_BYTES} byte limit"
         ));
     }
-    let bytes = fs::read(path).map_err(|error| format!("cannot read file: {error}"))?;
+    let bytes = crate::user_data::read_regular(path, MAX_PACK_BYTES)
+        .map_err(|error| format!("cannot read file: {error}"))?;
     if trust.require_signatures {
         verify_pack_signature(path, &bytes, trust)?;
     }
@@ -655,8 +656,8 @@ fn verify_pack_signature(
     if metadata.len() > MAX_SIGNATURE_FILE_BYTES {
         return Err("dictionary pack signature exceeds the byte limit".to_owned());
     }
-    let signature_bytes =
-        fs::read(signature_path).map_err(|_| "cannot read dictionary pack signature".to_owned())?;
+    let signature_bytes = crate::user_data::read_regular(&signature_path, MAX_SIGNATURE_FILE_BYTES)
+        .map_err(|_| "cannot read dictionary pack signature".to_owned())?;
     let signature_source = std::str::from_utf8(&signature_bytes)
         .map_err(|_| "dictionary pack signature is not UTF-8".to_owned())?;
     let (key_id, signature) = parse_pack_signature(signature_source)?;

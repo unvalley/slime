@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 extension Notification.Name {
@@ -258,6 +259,20 @@ final class UserDataStore {
             "Slime",
             isDirectory: true
         ))
+        // Migrate only Slime's own store, never a caller-supplied directory.
+        do {
+            let directory = try openDirectory(create: true)
+            defer { close(directory) }
+            guard fchmod(directory, 0o700) == 0 else { throw POSIXError(.EACCES) }
+            for name in ["user_dictionary.tsv", "history.tsv", "history_preferences.tsv", "context_history.tsv"] {
+                if let file = try? openRegular(name, in: directory) {
+                    _ = fchmod(file.fileDescriptor, 0o600)
+                    try? file.close()
+                }
+            }
+        } catch {
+            NSLog("Slime could not restrict user data permissions")
+        }
     }
 
     init(directoryURL: URL) {
@@ -268,10 +283,7 @@ final class UserDataStore {
     }
 
     func loadDictionary() throws -> (entries: [UserDictionaryEntry], base: Data?) {
-        guard FileManager.default.fileExists(atPath: dictionaryURL.path) else {
-            return ([], nil)
-        }
-        let data = try Data(contentsOf: dictionaryURL)
+        guard let data = try currentData(at: dictionaryURL) else { return ([], nil) }
         guard let text = String(data: data, encoding: .utf8) else {
             throw UserDataStoreError.malformedFile(dictionaryURL.lastPathComponent)
         }
@@ -307,12 +319,8 @@ final class UserDataStore {
             throw UserDataStoreError.invalidEntry
         }
 
-        try FileManager.default.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true
-        )
         let data = try dictionaryData(entries)
-        try data.write(to: dictionaryURL, options: .atomic)
+        try writePrivate(data, to: dictionaryURL)
         NotificationCenter.default.post(name: .unvalleyUserDataDidChange, object: nil)
         return data
     }
@@ -333,10 +341,7 @@ final class UserDataStore {
     }
 
     func loadHistorySnapshot() throws -> (entries: [InputHistoryEntry], base: Data?) {
-        guard FileManager.default.fileExists(atPath: historyURL.path) else {
-            return ([], nil)
-        }
-        let data = try Data(contentsOf: historyURL)
+        guard let data = try currentData(at: historyURL) else { return ([], nil) }
         guard let text = String(data: data, encoding: .utf8) else {
             throw UserDataStoreError.malformedFile(historyURL.lastPathComponent)
         }
@@ -400,24 +405,17 @@ final class UserDataStore {
             throw UserDataStoreError.externallyModified
         }
         let preferencesUpdate = try historyPreferencesUpdate(retaining: entries)
-        try FileManager.default.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true
-        )
         var text = historyHeader
         for entry in entries {
             text += "\(entry.reading)\t\(entry.surface)\t\(entry.count)\t"
             text += "\(UInt64(entry.lastUsed.timeIntervalSince1970))\n"
         }
         let data = Data(text.utf8)
-        try data.write(to: historyURL, options: .atomic)
+        try writePrivate(data, to: historyURL)
         if let preferencesUpdate,
            try currentData(at: historyPreferencesURL) == preferencesUpdate.base
         {
-            try preferencesUpdate.proposed.write(
-                to: historyPreferencesURL,
-                options: .atomic
-            )
+            try writePrivate(preferencesUpdate.proposed, to: historyPreferencesURL)
         }
         NotificationCenter.default.post(name: .unvalleyUserDataDidChange, object: nil)
         return data
@@ -464,23 +462,90 @@ final class UserDataStore {
     }
 
     func revealDictionary() {
-        try? FileManager.default.createDirectory(
-            at: directoryURL,
-            withIntermediateDirectories: true
-        )
-        if !FileManager.default.fileExists(atPath: dictionaryURL.path) {
-            try? Data(dictionaryHeader.utf8).write(to: dictionaryURL, options: .atomic)
+        do {
+            if try currentData(at: dictionaryURL) == nil {
+                try writePrivate(Data(dictionaryHeader.utf8), to: dictionaryURL)
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([dictionaryURL])
+        } catch {
+            NSLog("Slime could not open its dictionary")
         }
-        NSWorkspace.shared.activateFileViewerSelecting([dictionaryURL])
     }
 
     private func isValid(_ value: String) -> Bool {
         !value.isEmpty && !value.contains("\t") && !value.contains("\n") && !value.contains("\r")
     }
 
+    private static let maxBytes = 32 * 1024 * 1024
+
+    private func openDirectory(create: Bool) throws -> Int32 {
+        if create {
+            try FileManager.default.createDirectory(
+                at: directoryURL, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        let fd = open(directoryURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid() else {
+            close(fd)
+            throw POSIXError(.EACCES)
+        }
+        return fd
+    }
+
+    private func openRegular(_ name: String, in directory: Int32) throws -> FileHandle? {
+        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+              (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= Self.maxBytes
+        else {
+            close(fd)
+            throw POSIXError(.EACCES)
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
     private func currentData(at url: URL) throws -> Data? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try Data(contentsOf: url)
+        let directory: Int32
+        do {
+            directory = try openDirectory(create: false)
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return nil
+        }
+        defer { close(directory) }
+        guard let file = try openRegular(url.lastPathComponent, in: directory) else { return nil }
+        defer { try? file.close() }
+        var data = Data()
+        while let chunk = try file.read(upToCount: 65536), !chunk.isEmpty {
+            guard data.count + chunk.count <= Self.maxBytes else { throw POSIXError(.EFBIG) }
+            data.append(chunk)
+        }
+        return data
+    }
+
+    private func writePrivate(_ data: Data, to url: URL) throws {
+        guard data.count <= Self.maxBytes else { throw POSIXError(.EFBIG) }
+        let directory = try openDirectory(create: true)
+        defer { close(directory) }
+        let name = ".slime-" + UUID().uuidString
+        let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try file.write(contentsOf: data)
+            try file.synchronize()
+            try file.close()
+            guard renameat(directory, name, directory, url.lastPathComponent) == 0 else {
+                throw POSIXError(.EIO)
+            }
+        } catch {
+            unlinkat(directory, name, 0)
+            throw error
+        }
     }
 }
 

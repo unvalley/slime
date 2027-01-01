@@ -8,7 +8,7 @@ let assets = URL(fileURLWithPath: CommandLine.arguments[1])
 let menuURL = URL(fileURLWithPath: CommandLine.arguments[2])
 let iconset = URL(fileURLWithPath: CommandLine.arguments[3])
 guard let mark = NSImage(contentsOf: assets.appendingPathComponent("mark.svg")),
-      let mascot = NSImage(contentsOf: assets.appendingPathComponent("mascot.png")) else {
+      let mascot = NSImage(contentsOf: assets.appendingPathComponent("mascot.svg")) else {
     fatalError("failed to load Slime artwork")
 }
 
@@ -73,15 +73,6 @@ func drawAppIcon(_ context: CGContext) {
     tile.stroke()
     tile.addClip()
 
-    // Reflected light beneath the jelly.
-    context.saveGState()
-    context.translateBy(x: 512, y: 270)
-    context.scaleBy(x: 1, y: 0.27)
-    let lime = NSColor(srgbRed: 0.68, green: 1, blue: 0.09, alpha: 0.42)
-    NSGradient(starting: lime, ending: lime.withAlphaComponent(0))?.draw(
-        fromCenter: .zero, radius: 0, toCenter: .zero, radius: 390, options: []
-    )
-    context.restoreGState()
     mascot.draw(in: CGRect(x: 157, y: 150, width: 710, height: 710))
 }
 
@@ -90,7 +81,14 @@ for points in [16, 32, 128, 256, 512] {
     for scale in [1, 2] {
         let suffix = scale == 2 ? "@2x" : ""
         let url = iconset.appendingPathComponent("icon_\(points)x\(points)\(suffix).png")
-        let bitmap = render(pixels: points * scale, points: points, draw: drawAppIcon)
+        let pixels = points * scale
+        let bitmap = render(pixels: pixels, points: points) { context in
+            if pixels <= 32 {
+                mark.draw(in: canvas.insetBy(dx: 64, dy: 64))
+            } else {
+                drawAppIcon(context)
+            }
+        }
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
             fatalError("failed to encode \(url.lastPathComponent)")
         }

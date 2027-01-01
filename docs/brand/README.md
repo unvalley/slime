@@ -8,7 +8,7 @@
 
 入力メニューとブラウザのタブでは、小さくても目と濁点を見分けられるように、ライムと炭色の2色で描いています。
 
-[ライト版](slime.png) · [ダーク版](slime-dark.png) · [マスコットの原画](../../assets/mascot.png) · [マークのSVG](../../assets/mark.svg)
+[ライト版](slime.png) · [ダーク版](slime-dark.png) · [マスコットの原画](../../assets/mascot.svg) · [マークのSVG](../../assets/mark.svg)
 
 ## 画像の更新
 

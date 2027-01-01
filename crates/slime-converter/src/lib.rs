@@ -6467,6 +6467,7 @@ impl Dictionary {
             ]
             .iter()
             .any(|time| reading[..start].ends_with(time));
+        let numeric = protected[start..].contains(&NUMERIC_START_UNPROTECTED);
         self.for_each_prefix(&reading[start..], |relative_end, mut entry| {
             if morning && entry.surface == "朝一" {
                 entry.word_cost = entry.word_cost.saturating_sub(5200);
@@ -6479,13 +6480,15 @@ impl Dictionary {
             {
                 entry.word_cost = entry.word_cost.saturating_sub(1800);
             }
-            protect_numeric_starts_inside_dictionary_entry(
-                reading,
-                start,
-                relative_end,
-                entry,
-                protected,
-            );
+            if numeric {
+                protect_numeric_starts_inside_dictionary_entry(
+                    reading,
+                    start,
+                    relative_end,
+                    entry,
+                    protected,
+                );
+            }
             callback(relative_end, entry);
         });
     }
@@ -7294,12 +7297,16 @@ impl Dictionary {
             }
             let suffix = &reading[start..];
 
+            // The predecessor set is fixed at this byte boundary. Words
+            // with the same left POS share their cheapest incoming path.
+            let mut costs = [None; 16];
             self.for_each_prefix_guarding_numeric_starts(
                 reading,
                 start,
                 &mut numeric_start_states,
                 |relative_end, entry| {
                     insert_connected_word(
+                        &mut costs,
                         &mut arena,
                         &mut future[relative_end - 1],
                         predecessors,
@@ -7321,6 +7328,7 @@ impl Dictionary {
                     numeric_start_states[start] == NUMERIC_START_PROTECTED,
                 );
                 insert_connected_word(
+                    &mut costs,
                     &mut arena,
                     &mut future[synthetic.end - start - 1],
                     predecessors,
@@ -7337,6 +7345,7 @@ impl Dictionary {
 
             let literal = &suffix[..character.len_utf8()];
             insert_connected_word(
+                &mut costs,
                 &mut arena,
                 &mut future[literal.len() - 1],
                 predecessors,
@@ -7819,6 +7828,7 @@ fn advance_surface_prefix(
 
 #[allow(clippy::too_many_arguments)]
 fn insert_connected_word<'a>(
+    costs: &mut [Option<(u16, i32)>; 16],
     arena: &mut Vec<NBestNode<'a>>,
     states: &mut NBestBucket,
     predecessors: &[usize],
@@ -7854,12 +7864,23 @@ fn insert_connected_word<'a>(
         return;
     }
 
+    let slot = &mut costs[usize::from(left_id) % 16];
+    if let Some((id, best)) = *slot
+        && id == left_id
+        && states.rejects(right_id, best.saturating_add(word_cost), limit)
+    {
+        return;
+    }
+    // This lower bound includes even paths excluded by a surface
+    // constraint. A cache collision only causes another full scan.
+    let mut cheapest = i32::MAX;
     for &predecessor in predecessors {
         let previous = &arena[predecessor];
-        let total_cost = previous
+        let incoming = previous
             .total_cost
-            .saturating_add(connection.cost(previous.right_id, left_id))
-            .saturating_add(word_cost);
+            .saturating_add(connection.cost(previous.right_id, left_id));
+        cheapest = cheapest.min(incoming);
+        let total_cost = incoming.saturating_add(word_cost);
         insert_n_best_node(
             arena,
             states,
@@ -7877,6 +7898,7 @@ fn insert_connected_word<'a>(
             limit,
         );
     }
+    *slot = Some((left_id, cheapest));
 }
 
 #[inline]

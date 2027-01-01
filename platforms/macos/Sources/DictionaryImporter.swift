@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct DictionaryImportResult: Equatable {
@@ -7,6 +8,7 @@ struct DictionaryImportResult: Equatable {
 }
 
 enum DictionaryImportError: LocalizedError {
+    case fileTooLarge
     case unreadableText
     case unsupportedPropertyList
     case noValidEntries
@@ -14,6 +16,8 @@ enum DictionaryImportError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .fileTooLarge:
+            "辞書を32 MiB以下のファイルに分割してください。"
         case .unreadableText:
             "辞書をUTF-8、UTF-16、またはShift JISのテキストとして読み込めませんでした。"
         case .unsupportedPropertyList:
@@ -47,6 +51,20 @@ enum DictionaryImporter {
     private static let trimCharacters = CharacterSet.whitespacesAndNewlines.union(
         CharacterSet(charactersIn: "\u{FEFF}")
     )
+
+    static func load(from url: URL) throws -> DictionaryImportResult {
+        guard url.isFileURL else { throw DictionaryImportError.unreadableText }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        do {
+            let data = try UserDataStore.readBounded(file)
+            return try parse(data: data, fileExtension: url.pathExtension)
+        } catch let error as POSIXError where error.code == .EFBIG {
+            throw DictionaryImportError.fileTooLarge
+        }
+    }
 
     static func parse(data: Data, fileExtension: String) throws -> DictionaryImportResult {
         if fileExtension.lowercased() == "plist" || looksLikePropertyList(data) {

@@ -519,6 +519,15 @@ final class UserDataStore {
         defer { close(directory) }
         guard let file = try openRegular(url.lastPathComponent, in: directory) else { return nil }
         defer { try? file.close() }
+        return try Self.readBounded(file)
+    }
+
+    static func readBounded(_ file: FileHandle) throws -> Data {
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        guard info.st_size <= maxBytes else { throw POSIXError(.EFBIG) }
         var data = Data()
         while let chunk = try file.read(upToCount: 65536), !chunk.isEmpty {
             guard data.count + chunk.count <= Self.maxBytes else { throw POSIXError(.EFBIG) }

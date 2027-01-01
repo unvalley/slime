@@ -811,6 +811,18 @@ enum AdapterTests {
             try expect(false, "settings must reject linked history")
         } catch is POSIXError {}
         try FileManager.default.removeItem(at: store.historyURL)
+        let imported = try DictionaryImporter.load(from: store.dictionaryURL)
+        try expect(imported.entries.first?.surface == "HOGE", "ordinary dictionary files must import")
+        let largeFile = directory.appendingPathComponent("oversized.txt")
+        try Data().write(to: largeFile)
+        let output = try FileHandle(forWritingTo: largeFile)
+        try output.truncate(atOffset: 32 * 1024 * 1024 + 1)
+        try output.close()
+        do {
+            _ = try DictionaryImporter.load(from: largeFile)
+            try expect(false, "oversized dictionary imports must be rejected before parsing")
+        } catch DictionaryImportError.fileTooLarge {}
+        try FileManager.default.removeItem(at: largeFile)
         let loaded = try store.loadDictionary()
         try expect(loaded.entries.map(\.surface) == ["HOGE"], "saved dictionary should reload")
         try expect(

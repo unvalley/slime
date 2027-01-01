@@ -229,11 +229,7 @@ final class SettingsModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            let data = try Data(contentsOf: url)
-            let result = try DictionaryImporter.parse(
-                data: data,
-                fileExtension: url.pathExtension
-            )
+            let result = try DictionaryImporter.load(from: url)
             let existing = Set(dictionary.map { "\($0.reading)\u{0}\($0.surface)" })
             let additions = result.entries.filter {
                 !existing.contains("\($0.reading)\u{0}\($0.surface)")

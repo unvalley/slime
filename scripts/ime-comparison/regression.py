@@ -133,6 +133,39 @@ def check_committed_context(engine):
     print(len(checks), "committed context checks passed")
 
 
+def check_inflections(engine):
+    # Move the commit boundary across を without changing the sentence.
+    classes = {
+        "く": ("く", "いた", "いて", "いている", "いてください", "かない", "ける", "けない"),
+        "る": ("る", "った", "って", "っている", "ってください", "らない", "れる", "れない"),
+        "う": ("う", "った", "って", "っている", "ってください", "わない", "える", "えない"),
+        "す": ("す", "した", "して", "している", "してください", "さない", "せる", "せない"),
+    }
+    count = 0
+    for noun, verb, word in [
+        ("記事", "かく", "書"), ("絵", "かく", "描"), ("ギター", "ひく", "弾"),
+        ("辞書", "ひく", "引"), ("話", "きく", "聞"), ("音楽", "きく", "聴"),
+        ("靴", "はく", "履"), ("問題", "とく", "解"), ("写真", "とる", "撮"),
+        ("メモ", "とる", "取"), ("猫", "かう", "飼"), ("野菜", "かう", "買"),
+        ("風邪", "なおす", "治"), ("文章", "なおす", "直"), ("道具", "つかう", "使"),
+    ]:
+        for ending in classes[verb[-1]]:
+            for left, particle in [(noun, "を"), (noun + "を", "")]:
+                keys = romaji(particle + verb[:-1] + ending)
+                expected = particle + word + ending
+                observed = engine.replay(keys, left=left)
+                menu = engine.replay(keys, left=left, candidates=True)
+                if observed != (expected, expected) or menu:
+                    raise AssertionError((left, keys, expected, observed, menu))
+                if ending.endswith(("てください", "ている")):
+                    prefix = keys[:-3] if ending.endswith("てください") else keys[:-1]
+                    menu = engine.replay(prefix, left=left, candidates=True, tab=True)
+                    if menu[:1] != [expected]:
+                        raise AssertionError((left, prefix, expected, menu))
+                count += 1
+    print(count, "committed verb inflections passed")
+
+
 def check_loanwords(engine):
     for left, keys, expected in [
         ("フランスは", "kameru", "カメルーン"),
@@ -368,6 +401,7 @@ def main():
     check_live_context(current)
     check_homophones(current)
     check_committed_context(current)
+    check_inflections(current)
     check_loanwords(current)
     check_potential_verbs(current)
     check_phonetic_tails(current)

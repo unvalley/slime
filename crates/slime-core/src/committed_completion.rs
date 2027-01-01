@@ -74,6 +74,12 @@ impl SlimeEngine {
             .live_preview
             .as_ref()
             .map_or(reading, |p| p.surface.as_str());
+        if let (Some(left), _) = self.conversion_contexts(None)
+            && predicate::inflected(reading, left.trim_end_matches([' ', '　'])).is_some()
+        {
+            menu.clear();
+            return;
+        }
         if shown.ends_with("デザイン") && self.romaji.pending() == "d" {
             menu.clear();
             return;
@@ -335,6 +341,35 @@ mod tests {
     }
 
     #[test]
+    fn inflected_verbs_cross_one_particle_only() {
+        for (left, keys, expected) in [
+            ("記事を", "kaku", "書く"),
+            ("絵", "wokaita", "を描いた"),
+            ("写真を", "totte", "撮って"),
+            ("猫", "wokawanai", "を飼わない"),
+            ("道具を", "tsukaeru", "使える"),
+            ("ギターを", "hikenai", "弾けない"),
+            ("風邪を", "naoshiteiru", "治している"),
+            ("友達に", "atta", "会った"),
+        ] {
+            let mut e = engine(left, keys);
+            assert_eq!(e.snapshot().preedit, expected, "{left}{keys}");
+            assert!(e.snapshot().candidates.is_empty(), "{left}{keys}");
+            e.handle(InputEvent::Space);
+            assert_eq!(e.snapshot().preedit, expected, "Space {left}{keys}");
+        }
+        for (left, reading) in [
+            ("猫を", "かいた"),
+            ("記事を", "かった"),
+            ("絵を", "をかいた"),
+            ("道具", "つかう"),
+            ("友達を", "あった"),
+        ] {
+            assert!(predicate::inflected(reading, left).is_none());
+        }
+    }
+
+    #[test]
     fn verbs_keep_their_objects_across_commit_and_in_live_conversion() {
         for (left, keys, expected) in [
             ("", "nosetai", "載せたい"),
@@ -392,6 +427,9 @@ mod tests {
                 "このでざいんどっく",
             ),
             ("デザイン", "dokk", "ドック", "どっく"),
+            ("記事を", "kaitekuda", "書いてください", "かいてください"),
+            ("絵", "wokaiteir", "を描いている", "をかいている"),
+            ("写真を", "tottekudas", "撮ってください", "とってください"),
             ("写真", "wonoseta", "を載せたい", "をのせたい"),
             ("", "sawarer", "触れる", "さわれる"),
             ("", "sawareruno", "触れるのか", "さわれるのか"),

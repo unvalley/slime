@@ -2,7 +2,7 @@
 //! Only the uncommitted reading can contribute text to the result.
 use super::{Dictionary, homophones::Choice};
 
-struct Verb {
+pub(super) struct Verb {
     stem: &'static str,
     spelling: &'static str,
     cues: &'static [&'static str],
@@ -97,6 +97,74 @@ fn split(reading: &str) -> Option<(&str, &str)> {
     valid.then_some((stem, ending))
 }
 
+// Match the inflection before resolving a homophone. The same sound can
+// belong to different paradigms (書いた vs 買いたい). The object, including
+// its particle, may straddle a commit. Never include committed bytes.
+pub(super) fn inflected<'a>(
+    reading: &'a str,
+    left: &str,
+) -> Option<(&'static Verb, &'a str, &'a str)> {
+    if left.is_empty() {
+        return None;
+    }
+    let tail = reading.strip_prefix(['を', 'に']).unwrap_or(reading);
+    let particle = &reading[..reading.len() - tail.len()];
+    let (root, ending) =
+        tail.split_at_checked(if tail.starts_with("なお") || tail.starts_with("つか") {
+            "なお".len()
+        } else {
+            "あ".len()
+        })?;
+    let stem = match (root, ending) {
+        (
+            "か" | "ひ" | "き" | "と" | "は",
+            "く" | "いた" | "いて" | "いてい" | "いている" | "いていた" | "いてく" | "いてくだ"
+            | "いてくださ" | "いてください" | "かない" | "かなかった" | "ける" | "けない",
+        ) => match root {
+            "か" => "かき",
+            "ひ" => "ひき",
+            "き" => "きき",
+            "と" => "とき",
+            _ => "はき",
+        },
+        (
+            "なお",
+            "す" | "した" | "して" | "してい" | "している" | "していた" | "してく" | "してくだ"
+            | "してくださ" | "してください" | "さない" | "さなかった" | "せる" | "せない",
+        ) => "なおし",
+        ("と", "る" | "らない" | "らなかった" | "れる" | "れない") => "とり",
+        ("か" | "つか" | "あ", "う" | "わない" | "わなかった" | "える" | "えない")
+        | (
+            "か" | "つか" | "あ" | "と",
+            "った" | "って" | "ってい" | "っている" | "っていた" | "ってく" | "ってくだ"
+            | "ってくださ" | "ってください",
+        ) => match root {
+            "か" => "かい",
+            "つか" => "つかい",
+            "あ" => "あい",
+            _ => "とり",
+        },
+        _ => return None,
+    };
+    let v = VERBS.iter().find(|v| {
+        v.stem == stem
+            && v.cues.iter().any(|s| {
+                s.strip_suffix(particle)
+                    .is_some_and(|cue| left.ends_with(cue))
+            })
+    })?;
+    Some((v, particle, ending))
+}
+
+fn conjugated(dictionary: &Dictionary, reading: &str, left: &str) -> Option<String> {
+    let (v, particle, ending) = inflected(reading, left)?;
+    if !dictionary.has_exact_entry(v.stem, v.spelling) {
+        return None;
+    }
+    let (end, _) = v.spelling.char_indices().next_back()?;
+    Some(format!("{particle}{}{ending}", &v.spelling[..end]))
+}
+
 pub(super) fn resolve(
     dictionary: &Dictionary,
     reading: &str,
@@ -107,6 +175,13 @@ pub(super) fn resolve(
     // followed by a recognized inflection warrants checking the boundary.
     if reading.len() > 24 * 'あ'.len_utf8() {
         return None;
+    }
+    let left = left.trim_end_matches([' ', '　']);
+    if let Some(surface) = conjugated(dictionary, reading, left) {
+        return Some(Choice {
+            surface,
+            contextual: true,
+        });
     }
     if let Some(object) = reading.strip_suffix("かく")
         && (object.ends_with("でざいんどっくを")
@@ -141,13 +216,15 @@ pub(super) fn resolve(
             contextual: true,
         });
     }
+    if left.is_empty() && !reading.contains(['を', 'に']) && !reading.starts_with("のせ") {
+        return None;
+    }
     let (prefix, tail) = reading
         .rsplit_once(['を', 'に'])
         .map_or(("", reading), |(_, tail)| {
             (&reading[..reading.len() - tail.len()], tail)
         });
     let (stem, ending) = split(tail)?;
-    let left = left.trim_end_matches([' ', '　']);
     let lead;
     let cue = if prefix.is_empty() {
         left
@@ -210,10 +287,27 @@ pub(super) fn completion(
     pending: &str,
     left: &str,
 ) -> Option<(String, String)> {
+    if left.is_empty() {
+        return None;
+    }
+    // Wait for the auxiliary itself. Bare て and past tense are complete.
+    let suffix = match pending {
+        "" | "s" if prefix.ends_with("てくだ") => Some("さい"),
+        "" | "i" if prefix.ends_with("てくださ") => Some("い"),
+        "r" if prefix.ends_with("てい") => Some("る"),
+        "i" if prefix.ends_with('な') => Some("い"),
+        _ => None,
+    };
+    if let Some(rest) = suffix {
+        let full = format!("{prefix}{rest}");
+        let surface = conjugated(dictionary, &full, left)?;
+        return Some((full, surface));
+    }
     let tail = prefix.strip_prefix(['を', 'に']).unwrap_or(prefix);
     let particle = &prefix[..prefix.len() - tail.len()];
     let (stem, rest) = split_stem(tail)?;
     let ending = match (rest, pending) {
+        ("た", "") if stem == "なおし" => return None,
         ("", "t") | ("た", "") => "たい",
         ("", "m") | ("ま", "") => "ます",
         _ => return None,

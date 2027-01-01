@@ -20,3 +20,11 @@ jobs:
       - run: scripts/test-macos-adapter.sh
       - run: scripts/build-macos.sh
       - run: scripts/verify-macos-bundle.sh
+      - name: Check the community input method without signing credentials
+        env:
+          SLIME_BILLING_ENVIRONMENT: community
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          scripts/build-macos.sh
+          scripts/verify-macos-bundle.sh
+          python3 scripts/macos-notices.py false > /dev/null

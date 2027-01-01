@@ -41,7 +41,20 @@ else
 fi
 
 entitlements="$(codesign -d --entitlements - "$bundle_dir" 2>/dev/null)"
-if [[ "$entitlements" != *"com.apple.security.get-task-allow"* ]]; then
+if [[ "${SLIME_DISTRIBUTION:-0}" == 1 ]]; then
+  test -s "$bundle_dir/Contents/Resources/ThirdPartyNotices.txt"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :SlimeBillingEnvironment' "$bundle_dir/Contents/Info.plist")" = "$SLIME_BILLING_ENVIRONMENT"
+  for item in "$bundle_dir" "$bundle_dir/Contents/Frameworks/libslime_ffi.dylib"; do
+    signature="$(codesign -dv --verbose=4 "$item" 2>&1)"
+    [[ "$signature" == *"Authority=$SLIME_CODESIGN_IDENTITY"* ]]
+    [[ "$signature" == *"(runtime)"* && "$signature" == *"Timestamp="* ]]
+    [[ "$(codesign -d --entitlements - "$item" 2>/dev/null)" != *get-task-allow* ]]
+  done
+  for binary in "$executable" "$bundle_dir/Contents/Frameworks/libslime_ffi.dylib"; do
+    test "$(lipo -archs "$binary")" = arm64
+    test "$(vtool -show-build "$binary" | awk '/minos/ {print $2}')" = 13.0
+  done
+elif [[ "$entitlements" != *"com.apple.security.get-task-allow"* ]]; then
   echo "development input method entitlement is missing" >&2
   exit 1
 fi

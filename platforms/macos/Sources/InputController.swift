@@ -72,12 +72,14 @@ final class SlimeController: IMKInputController {
         guard let inputClient = sender as? (any IMKTextInput & NSObjectProtocol) else {
             return false
         }
+        #if !SLIME_COMMUNITY
         guard SlimeAccessController.shared.allowsInput else {
             DispatchQueue.main.async {
                 SettingsWindowController.shared.present(initialTab: .license)
             }
             return true
         }
+        #endif
         let initialSelection = hasComposition ? nil : inputClient.selectedRange()
         if let initialSelection,
            inputContextBoundary.shouldReset(

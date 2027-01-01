@@ -1,6 +1,6 @@
 # Polar billing
 
-Slimeの配布ビルドは、PolarのsubscriptionとLicense Keys benefitを使って利用権を確認する。
+Slimeの `production` ビルドは、PolarのsubscriptionとLicense Keys benefitを使って利用権を確認する。
 入力内容、ユーザー辞書、入力履歴は課金処理に送らない。Polarへ送るのは利用者が入力したライセンスキーと、公開情報であるorganization ID / benefit IDだけである。
 
 ## Polar production setup

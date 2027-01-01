@@ -27,6 +27,23 @@ case "$bundle_dir" in
   *) echo "refusing to replace unexpected path: $bundle_dir" >&2; exit 1 ;;
 esac
 
+distribution="${SLIME_DISTRIBUTION:-0}"
+billing_environment="${SLIME_BILLING_ENVIRONMENT:-development}"
+if [[ "$distribution" == 1 ]]; then
+  [[ "$codesign_identity" == "Developer ID Application: "* && "$(uname -m)" == arm64 ]] || {
+    echo "Distribution requires Apple silicon and a Developer ID Application identity" >&2
+    exit 1
+  }
+  [[ "$billing_environment" == community || "$billing_environment" == production ]] || {
+    echo "Set SLIME_BILLING_ENVIRONMENT to community or production for distribution" >&2
+    exit 1
+  }
+  export MACOSX_DEPLOYMENT_TARGET=13.0
+elif [[ "$distribution" != 0 ]]; then
+  echo "Expected SLIME_DISTRIBUTION=0 or 1" >&2
+  exit 1
+fi
+
 if [[ -z "$codesign_identity" ]]; then
   codesign_identity="$(security find-identity -v -p codesigning \
     | sed -n 's/.*"\(Apple Development:.*\)"/\1/p' \
@@ -84,7 +101,7 @@ fi
 build_slime_ffi() {
   MACOSX_DEPLOYMENT_TARGET=13.0 cargo build \
     --manifest-path "$workspace_dir/Cargo.toml" \
-    --release \
+    --locked --release \
     -p slime-ffi \
     "$@"
 }
@@ -98,7 +115,16 @@ fi
 rm -rf "$bundle_dir"
 mkdir -p "$macos_dir" "$frameworks_dir" "$resources_dir"
 
+billing_sources=(
+  "$workspace_dir/platforms/macos/Sources/Licensing.swift"
+  "$workspace_dir/platforms/macos/Sources/LicenseSettingsView.swift"
+)
+if [[ "$billing_environment" == community ]]; then
+  billing_sources=(-D SLIME_COMMUNITY)
+fi
+
 swiftc \
+  -target "$(uname -m)-apple-macosx13.0" \
   -O -whole-module-optimization -swift-version 5 \
   -module-name Slime \
   -import-objc-header "$workspace_dir/crates/slime-ffi/include/slime_ffi.h" \
@@ -118,8 +144,7 @@ swiftc \
   "$workspace_dir/platforms/macos/Sources/KeyEventMapping.swift" \
   "$workspace_dir/platforms/macos/Sources/TextClientActions.swift" \
   "$workspace_dir/platforms/macos/Sources/CandidatePanel.swift" \
-  "$workspace_dir/platforms/macos/Sources/Licensing.swift" \
-  "$workspace_dir/platforms/macos/Sources/LicenseSettingsView.swift" \
+  "${billing_sources[@]}" \
   "$workspace_dir/platforms/macos/Sources/SettingsWindow.swift" \
   "$workspace_dir/platforms/macos/Sources/InputController.swift" \
   "$workspace_dir/platforms/macos/Sources/main.swift" \
@@ -127,10 +152,9 @@ swiftc \
 
 cp "$workspace_dir/target/release/libslime_ffi.dylib" "$frameworks_dir/"
 cp "$workspace_dir/platforms/macos/Resources/Info.plist" "$contents_dir/Info.plist"
-billing_environment="${SLIME_BILLING_ENVIRONMENT:-development}"
 /usr/libexec/PlistBuddy -c "Add :SlimeBillingEnvironment string $billing_environment" "$contents_dir/Info.plist"
 case "$billing_environment" in
-  development)
+  development|community)
     ;;
   production)
     billing_organization_id="${SLIME_POLAR_ORGANIZATION_ID:-$production_polar_organization_id}"
@@ -147,7 +171,7 @@ case "$billing_environment" in
     exit 1
     ;;
 esac
-if [[ "$billing_environment" != "development" ]]; then
+if [[ "$billing_environment" == production || "$billing_environment" == sandbox ]]; then
   if [[ -z "$billing_organization_id" || -z "$billing_benefit_id" || -z "$billing_checkout_url" ]]; then
     echo "Missing Polar configuration for $billing_environment billing" >&2
     exit 1
@@ -200,12 +224,16 @@ cc \
   "$workspace_dir/platforms/macos/RegisterInputSource.c" \
   -o "$workspace_dir/target/macos/register-input-source"
 
-codesign --force --sign "$codesign_identity" "$frameworks_dir/libslime_ffi.dylib"
-codesign \
-  --force \
-  --deep \
-  --sign "$codesign_identity" \
-  --entitlements "$workspace_dir/platforms/macos/Slime.entitlements" \
-  "$bundle_dir"
+if [[ "$distribution" == 1 ]]; then
+  python3 "$workspace_dir/scripts/macos-notices.py" "$neural_enabled" > "$resources_dir/ThirdPartyNotices.txt"
+  chmod -R a+rX,go-w "$bundle_dir"
+  signing=(--force --timestamp --options runtime --sign "$codesign_identity")
+  codesign "${signing[@]}" "$frameworks_dir/libslime_ffi.dylib"
+  codesign "${signing[@]}" "$bundle_dir"
+else
+  codesign --force --sign "$codesign_identity" "$frameworks_dir/libslime_ffi.dylib"
+  codesign --force --sign "$codesign_identity" \
+    --entitlements "$workspace_dir/platforms/macos/Slime.entitlements" "$bundle_dir"
+fi
 
 echo "Built $bundle_dir"

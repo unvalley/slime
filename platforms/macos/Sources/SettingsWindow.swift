@@ -291,7 +291,10 @@ enum InstalledDictionaryPackBridge {
 }
 
 enum SettingsTab: String, CaseIterable {
-    case general, dates, packs, dictionary, history, license
+    case general, dates, packs, dictionary, history
+    #if !SLIME_COMMUNITY
+    case license
+    #endif
 
     var title: String {
         switch self {
@@ -300,7 +303,9 @@ enum SettingsTab: String, CaseIterable {
         case .packs: return "分野別・追加辞書"
         case .dictionary: return "ユーザー辞書"
         case .history: return "入力履歴"
+        #if !SLIME_COMMUNITY
         case .license: return "ライセンス"
+        #endif
         }
     }
 
@@ -311,7 +316,9 @@ enum SettingsTab: String, CaseIterable {
         case .packs: return "books.vertical.fill"
         case .dictionary: return "character.book.closed.fill"
         case .history: return "clock.arrow.circlepath"
+        #if !SLIME_COMMUNITY
         case .license: return "key"
+        #endif
         }
     }
 
@@ -322,7 +329,9 @@ enum SettingsTab: String, CaseIterable {
         case .packs: return .purple
         case .dictionary: return .blue
         case .history: return .orange
+        #if !SLIME_COMMUNITY
         case .license: return .green
+        #endif
         }
     }
 
@@ -333,7 +342,9 @@ enum SettingsTab: String, CaseIterable {
         case .packs: return "テクノロジー ビジネス クリエイティブ 専門用語 辞書パック"
         case .dictionary: return "登録 単語 追加 読み込み 書き出す インポート エクスポート"
         case .history: return "学習データ 整理 消去 削除"
+        #if !SLIME_COMMUNITY
         case .license: return "購入 ライセンスキー 有効化"
+        #endif
         }
     }
 }
@@ -482,7 +493,9 @@ struct SettingsRootView: View {
                 switch selection {
                 case .dictionary: DictionarySettingsView(model: model).padding([.horizontal, .bottom], 20)
                 case .history: HistorySettingsView(model: model).padding([.horizontal, .bottom], 20)
+                #if !SLIME_COMMUNITY
                 case .license: LicenseSettingsView()
+                #endif
                 default: GeneralSettingsView(model: model, tab: selection).id(selection)
                 }
             }

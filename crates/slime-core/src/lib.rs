@@ -5439,6 +5439,7 @@ impl SlimeEngine {
             if let Some((offset, _)) = displayed.grapheme_indices(true).next_back() {
                 displayed.truncate(offset);
                 let had_candidates = self.candidate_kind.is_some();
+                let privacy = self.composition_privacy;
                 self.clear_composition();
                 let mut actions = Vec::with_capacity(2);
                 if had_candidates {
@@ -5450,6 +5451,9 @@ impl SlimeEngine {
                     // A cut through a compound has no reliable kana boundary.
                     // Retain its exact surface as literal input, just as if
                     // pasted, without inventing a reading for history.
+                    // Delete rebuilt the lattice, but the surviving text
+                    // still belongs to the same private composition.
+                    self.composition_privacy = privacy;
                     self.edit.prefix.clone_from(&displayed);
                     actions.push(SlimeAction::UpdatePreedit(displayed));
                 }
@@ -5479,6 +5483,12 @@ impl SlimeEngine {
             self.raw_input = self.reading.is_empty().then(String::new);
         }
 
+        if self.reading.is_empty()
+            && self.romaji.pending().is_empty()
+            && self.edit.prefix.is_empty()
+        {
+            self.composition_privacy = CompositionPrivacy::FollowPreferences;
+        }
         let mut actions = self.refresh_composition_actions();
         if had_completions
             && !actions.contains(&SlimeAction::HideCandidates)
@@ -23602,6 +23612,29 @@ mod tests {
             }
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn deleting_part_of_a_private_composition_preserves_privacy_until_empty() {
+        for live_conversion in [true, false] {
+            let mut engine = SlimeEngine::bundled();
+            let normal = EnginePreferences {
+                live_conversion,
+                ..EnginePreferences::default()
+            };
+            engine.set_preferences(EnginePreferences {
+                private_mode: true,
+                ..normal
+            });
+            type_text(&mut engine, "kana");
+            engine.set_preferences(normal);
+            engine.handle(InputEvent::Backspace);
+            assert!(!engine.preedit().is_empty());
+            assert!(engine.is_private());
+            engine.handle(InputEvent::Backspace);
+            assert!(engine.preedit().is_empty());
+            assert!(!engine.is_private());
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ impl Counts {
         }
     }
 }
+const MAX_CLAUSE_BYTES: usize = 85 * 'あ'.len_utf8();
 const MIN_READING_BYTES: usize = 9 * 'あ'.len_utf8();
 const STOP: char = '。';
 
@@ -237,6 +238,41 @@ fn confirms_compound(
 }
 
 impl SentencePreview {
+    // Anchor both representations at the same comma. Beyond the bounded
+    // lattice, only the active clause needs decoding.
+    fn active_clause<'a>(&self, reading: &'a str) -> Option<(String, &'a str)> {
+        let (lead, tail) = reading.rsplit_once('、')?;
+        if !reading.starts_with(&self.visible.reading) || tail.len() < MIN_READING_BYTES {
+            return None;
+        }
+        let head = if let Some(suffix) = lead.strip_prefix(&self.visible.reading) {
+            // The latest comma was typed after the last accepted proposal.
+            // Include the still literal text up to that comma.
+            super::joined_live_surface(&self.visible.surface, suffix)
+        } else {
+            let (old_lead, _) = self.visible.reading.rsplit_once('、')?;
+            if old_lead != lead {
+                return None;
+            }
+            self.visible.surface.rsplit_once('、')?.0.to_owned()
+        };
+        Some((head, tail))
+    }
+
+    // The incremental decoder can disagree with the sentence model far
+    // before a protected ending. Keep the visible clause when only its
+    // final kana are at issue (e.g. とおも before と思います).
+    fn extend_ending(&self, reading: &str, base: &str) -> Option<String> {
+        let previous = &self.visible;
+        let added = reading.strip_prefix(&previous.reading)?;
+        if added.is_empty() || added.len() > 4 * 'あ'.len_utf8() || !base.ends_with(added) {
+            return None;
+        }
+        let suffix = grammar::ending(reading)?;
+        let visible = super::joined_live_surface(&previous.surface, added);
+        visible.ends_with(suffix).then_some(visible)
+    }
+
     fn appends_single_kanji(&self, proposal: &LiveStablePrefix) -> bool {
         !self.visible.surface.ends_with(super::is_kanji_character)
             && proposal.reading.len() == self.visible.reading.len() + 'あ'.len_utf8()
@@ -495,7 +531,12 @@ impl SlimeEngine {
                 .as_ref()
                 .is_some_and(|p| p.checkpoint_kind == super::LiveCheckpointKind::Contextual)
             && !self.edit.blocks_ranking()
-            && (MIN_READING_BYTES..=85 * 3).contains(&self.reading.len())
+            && self.reading.len() >= MIN_READING_BYTES
+            && (self.reading.len() <= MAX_CLAUSE_BYTES
+                || self
+                    .reading
+                    .rsplit_once('、')
+                    .is_some_and(|(_, tail)| tail.len() <= MAX_CLAUSE_BYTES))
     }
 
     fn can_rank_sentence_reading(&self, reading: &str) -> bool {
@@ -613,8 +654,24 @@ impl SlimeEngine {
         }) {
             return;
         }
-        let Some((surface, stop)) = self.sentence_candidate(model, &reading, &base, old.is_none())
-        else {
+        let candidate = if reading.len() > MAX_CLAUSE_BYTES {
+            let Some((head, tail)) = old.as_ref().and_then(|p| p.active_clause(&reading)) else {
+                self.sentence_preview = old;
+                return;
+            };
+            let last = base.rsplit_once('、').map_or(tail, |(_, b)| b);
+            let Some((suffix, stop)) = self.sentence_candidate(model, tail, last, false) else {
+                self.sentence_preview = old;
+                return;
+            };
+            let mut surface = head;
+            surface.push('、');
+            surface.push_str(&suffix);
+            Some((surface, stop))
+        } else {
+            self.sentence_candidate(model, &reading, &base, old.is_none())
+        };
+        let Some((surface, stop)) = candidate else {
             return;
         };
         let prior = old.filter(|p| reading.starts_with(&p.proposal.reading));
@@ -633,22 +690,44 @@ impl SlimeEngine {
             self.sentence_preview = prior;
             return;
         }
+        let visible = self.choose_visible(&proposal, prior, base, stop);
+        self.sentence_preview = Some(SentencePreview {
+            visible,
+            proposal,
+            repaired: None,
+        });
+    }
+
+    fn choose_visible(
+        &self,
+        proposal: &LiveStablePrefix,
+        prior: Option<SentencePreview>,
+        base: String,
+        stop: f32,
+    ) -> LiveStablePrefix {
         // The last forward log probability estimates a sentence break.
         // At weak boundaries wait for agreement on the next kana, unless
         // the dictionary confirms a multi-kana word at the right edge.
-        let visible = if grammar::breaks_ending(&proposal.reading, &base, &proposal.surface)
-            || super::live_conversion::breaks_boundary(
-                &self.dictionary,
-                &proposal.reading,
-                &base,
-                &proposal.surface,
-            ) {
+        if grammar::breaks_ending(&proposal.reading, &base, &proposal.surface) {
+            LiveStablePrefix {
+                reading: proposal.reading.clone(),
+                surface: prior
+                    .as_ref()
+                    .and_then(|p| p.extend_ending(&proposal.reading, &base))
+                    .unwrap_or(base),
+            }
+        } else if super::live_conversion::breaks_boundary(
+            &self.dictionary,
+            &proposal.reading,
+            &base,
+            &proposal.surface,
+        ) {
             LiveStablePrefix {
                 reading: proposal.reading.clone(),
                 surface: base,
             }
         } else if let Some(p) = &prior
-            && p.defer_rewrite(&proposal, &base, stop)
+            && p.defer_rewrite(proposal, &base, stop)
         {
             p.visible.clone()
         } else if stop >= -3.9
@@ -657,10 +736,10 @@ impl SlimeEngine {
                     .surface
                     .ends_with(['う', 'る', 'た', 'い', 'す', 'だ']))
             || proposal.surface.ends_with('、')
-            || self.confirms_particle_boundary(&proposal, &base, prior.as_ref())
+            || self.confirms_particle_boundary(proposal, &base, prior.as_ref())
             // A word that normally takes a particle can have a low stop
             // probability even when both decoders agree it is complete.
-            || ((stop >= -8. || confirms_compound(&proposal, &base, prior.as_ref()))
+            || ((stop >= -8. || confirms_compound(proposal, &base, prior.as_ref()))
                 && proposal.surface.ends_with(is_live_converted_character)
                 && self
                     .dictionary
@@ -685,12 +764,7 @@ impl SlimeEngine {
                 reading: proposal.reading.clone(),
                 surface: base,
             }
-        };
-        self.sentence_preview = Some(SentencePreview {
-            visible,
-            proposal,
-            repaired: None,
-        });
+        }
     }
 
     pub(super) fn sentence_display(&self) -> Option<String> {
@@ -749,6 +823,51 @@ impl SlimeEngine {
 mod tests {
     use super::*;
     use crate::{EnginePreferences, InputEvent, SlimeAction};
+
+    #[test]
+    fn subsequent_commas_keep_the_already_visible_clause() {
+        let mut sentence = preview().sentence_preview.unwrap();
+        sentence.visible.reading = "あした、あさ".into();
+        sentence.visible.surface = "明日、朝".into();
+        let tail = "よていをかくにんする";
+        for (lead, expected) in [
+            ("あした、あさに", "明日、朝に"),
+            ("あした、あさ", "明日、朝"),
+        ] {
+            let reading = format!("{lead}、{tail}");
+            assert_eq!(
+                sentence.active_clause(&reading),
+                Some((expected.into(), tail))
+            );
+        }
+        assert_eq!(
+            sentence.active_clause("あした、あさのよていをかくにんする"),
+            Some(("明日".into(), "あさのよていをかくにんする"))
+        );
+        assert!(
+            sentence
+                .active_clause("きのう、あさのよていをかくにんする")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn ending_deferral_keeps_the_visible_spelling() {
+        let mut sentence = preview().sentence_preview.unwrap();
+        sentence.visible.reading.push_str("とお");
+        sentence.visible.surface.push_str("とお");
+        assert_eq!(
+            sentence
+                .extend_ending("まんぞくいくしあがりとおも", "満足行く仕上がりとおも")
+                .as_deref(),
+            Some("満足いく仕上がりとおも")
+        );
+        assert!(
+            sentence
+                .extend_ending("しあがりとおも", "仕上がりとおも")
+                .is_none()
+        );
+    }
 
     fn preview() -> SlimeEngine {
         let mut engine = SlimeEngine::bundled();

@@ -129,7 +129,7 @@ fn required_stem(head: &str, suffix: &str) -> Option<EndingStem> {
     }
 }
 
-fn ending(reading: &str) -> Option<&str> {
+pub(super) fn ending(reading: &str) -> Option<&str> {
     if let Some(suffix) = polite_ending(reading) {
         return Some(suffix);
     }

@@ -47,6 +47,8 @@ def check_live_context(engine):
     # Check the transient frame as well as the final string. A correct
     # final conversion alone can hide a distracting intermediate rewrite.
     checks = [
+        ("kakin", "n", "かきん", "課金"),
+        ("kakin", "otennpura", "かきん", "牡蠣の天ぷら"),
         ("ryourin", "i", "料理n", "料理に"),
         ("ryourin", "n", "料理n", "両輪"),
         ("kagawake", "nn", "香川け", "香川県"),
@@ -130,7 +132,19 @@ def check_committed_context(engine):
         observed = engine.replay(keys, left=left)
         if menu[:1] != [expected] or observed != (expected, expected):
             raise AssertionError((left, keys, expected, menu, observed))
-    print(len(checks), "committed context checks passed")
+    senses = [
+        ("", "hanneisuru", "反映する"),
+        ("変更を", "hanneisuru", "反映する"),
+        ("本番に", "hannei", "反映"),
+        ("国の", "hannei", "繁栄"),
+        ("経済が", "hanneisuru", "繁栄する"),
+        ("平和と", "hannei", "繁栄"),
+    ]
+    for left, keys, expected in senses:
+        actual = engine.replay(keys, left=left)
+        if actual != (expected, expected):
+            raise AssertionError((left, keys, expected, actual))
+    print(len(checks) + len(senses), "committed context checks passed")
 
 
 def check_inflections(engine):

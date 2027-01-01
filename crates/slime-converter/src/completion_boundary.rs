@@ -281,6 +281,27 @@ impl Dictionary {
         found
     }
 
+    /// A single n after a short noun can start a particle (かき + の).
+    /// Require two different single-kanji nouns, ignoring inflected fragments,
+    /// proper names and duplicate entries for the same spelling.
+    #[must_use]
+    pub fn ambiguous_short_noun(&self, reading: &str) -> bool {
+        let mut first = None;
+        let mut ambiguous = false;
+        if let Some(dict) = self.bundled {
+            dict.for_each_exact(reading, |entry| {
+                if matches!(entry.left_id, 1841 | 1851)
+                    && entry.word_cost <= 6500
+                    && entry.surface.len() == '字'.len_utf8()
+                    && entry.surface.chars().all(is_ideographic_character)
+                {
+                    ambiguous |= *first.get_or_insert(entry.surface) != entry.surface;
+                }
+            });
+        }
+        ambiguous
+    }
+
     /// Require a common, independent noun for an already-converted phrase tail.
     #[must_use]
     pub fn common_noun_tail(&self, reading: &str, shown: &str) -> bool {

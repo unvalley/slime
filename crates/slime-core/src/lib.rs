@@ -32,6 +32,7 @@ pub use sentence_live::SentenceModel;
 mod settled_live;
 mod text_transform;
 mod typo_correction;
+mod usage;
 mod user_data;
 
 use dictionary_packs::DictionaryPackStore;
@@ -3580,6 +3581,9 @@ impl SlimeEngine {
             }
         }
         self.prune_split_mora(&state.request.reading, &mut pending_candidates);
+        if correction_position == 0 {
+            self.repair_winner(&state.request.reading, &mut pending_candidates);
+        }
         self.candidates = pending_candidates;
         Some(self.candidate_actions())
     }
@@ -4653,6 +4657,15 @@ impl SlimeEngine {
             rescore_candidate_limit,
             bypass_long_input_confidence,
         );
+        if rescore.is_none()
+            && candidates.is_empty()
+            && self.sentence_model.is_some()
+            && explicit_previous_surface.is_none()
+            && let Some(first) = dictionary_candidates.first()
+            && let Some(surface) = self.usage_choice(reading, &first.surface)
+        {
+            candidates.push(surface);
+        }
         for candidate in dictionary_candidates {
             push_unique(&mut candidates, candidate.surface);
         }
@@ -5527,6 +5540,19 @@ impl SlimeEngine {
         {
             return None;
         }
+        if self.romaji.pending() == "n"
+            && self.reading.len() == 2 * 'あ'.len_utf8()
+            && reading.strip_suffix('ん') == Some(&self.reading)
+            && self.sentence_model.is_some()
+            && preview.surface.chars().all(is_kanji_character)
+            && self.dictionary.ambiguous_short_noun(&self.reading)
+            && !self
+                .dictionary
+                .is_common_completion_base(reading, &preview.surface)
+            && !self.live_ranking_target_is_personalized(reading)
+        {
+            return Some(reading.clone());
+        }
         if live_conversion::short_nasal(reading)
             && (!self.romaji.pending().is_empty()
                 || self.session_history.previous_surface().is_none())
@@ -5584,6 +5610,12 @@ impl SlimeEngine {
             && self.edit.prefix.is_empty()
         {
             self.refine_live_tail(&mut text);
+            let pending = self.romaji.pending();
+            let kana = text.strip_suffix(pending).unwrap_or(&text);
+            if let Some(mut corrected) = self.usage_choice(&self.reading, kana) {
+                corrected.push_str(&text[kana.len()..]);
+                text = corrected;
+            }
         }
         text
     }

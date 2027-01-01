@@ -2317,6 +2317,12 @@ impl SurfaceEdit {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompositionPrivacy {
+    FollowPreferences,
+    PrivateUntilClear,
+}
+
 #[derive(Clone, Debug)]
 pub struct SlimeEngine {
     live_generation: u64,
@@ -2340,6 +2346,7 @@ pub struct SlimeEngine {
     active_segment: usize,
     transformed_surface: Option<String>,
     preferences: EnginePreferences,
+    composition_privacy: CompositionPrivacy,
     live_preview: Option<LivePreview>,
     settled: Option<LiveStablePrefix>,
     held_preview: Option<LiveStablePrefix>,
@@ -2413,6 +2420,7 @@ impl SlimeEngine {
             active_segment: 0,
             transformed_surface: None,
             preferences: EnginePreferences::default(),
+            composition_privacy: CompositionPrivacy::FollowPreferences,
             live_preview: None,
             settled: None,
             held_preview: None,
@@ -2551,12 +2559,32 @@ impl SlimeEngine {
         engine
     }
 
+    fn is_private(&self) -> bool {
+        self.preferences.private_mode
+            || self.composition_privacy == CompositionPrivacy::PrivateUntilClear
+    }
+
     pub fn set_preferences(&mut self, preferences: EnginePreferences) -> Vec<SlimeAction> {
         self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
         self.live_generation = next_live_generation();
-        if (!self.preferences.private_mode && preferences.private_mode)
+        // Secure Event Input can end before the user commits. Keep the
+        // current marked text private through conversion and selection.
+        if self.preferences.private_mode
+            && !preferences.private_mode
+            && (!self.reading.is_empty()
+                || !self.romaji.pending().is_empty()
+                || !self.edit.prefix.is_empty()
+                || self.candidate_kind.is_some())
+        {
+            self.composition_privacy = CompositionPrivacy::PrivateUntilClear;
+        }
+        if self.preferences.private_mode != preferences.private_mode {
+            self.recent_live_selections.clear();
+            self.candidate_rescore = None;
+        }
+        if self.preferences.private_mode != preferences.private_mode
             || (self.preferences.history_learning && !preferences.history_learning)
         {
             self.session_history.reset_context();
@@ -2643,7 +2671,7 @@ impl SlimeEngine {
     /// caret. Conversion can use both sides. Neither side is persisted.
     pub fn set_external_context(&mut self, left_surface: &str, right_surface: &str) {
         self.live_generation = next_live_generation();
-        if self.preferences.private_mode {
+        if self.is_private() {
             self.session_history.reset_context();
         } else {
             self.session_history
@@ -4004,7 +4032,7 @@ impl SlimeEngine {
     #[must_use]
     pub fn live_candidate_ranking_snapshot(&self) -> Option<LiveCandidateRankingSnapshot> {
         if !self.preferences.live_conversion
-            || self.preferences.private_mode
+            || self.is_private()
             || self.phase() != Phase::Composing
             || self.live_preview_suppressed
             || self.edit.blocks_ranking()
@@ -4131,7 +4159,7 @@ impl SlimeEngine {
     ) -> Option<Vec<SlimeAction>> {
         if self.live_generation != snapshot.generation
             || !self.preferences.live_conversion
-            || self.preferences.private_mode
+            || self.is_private()
             || self.phase() != Phase::Composing
             || self.live_preview_suppressed
             || self.edit.blocks_ranking()
@@ -4215,7 +4243,7 @@ impl SlimeEngine {
         let selection = self.live_neural_selection.as_ref()?;
         (selection.generation == self.live_generation
             && self.preferences.live_conversion
-            && !self.preferences.private_mode
+            && !self.is_private()
             && self.phase() == Phase::Composing
             && !self.live_preview_suppressed
             && self.romaji.pending().is_empty()
@@ -4640,7 +4668,7 @@ impl SlimeEngine {
         &'a self,
         explicit_previous_surface: Option<&'a str>,
     ) -> (Option<&'a str>, &'a str) {
-        if self.preferences.private_mode {
+        if self.is_private() {
             return (None, "");
         }
         let previous_surface =
@@ -4749,7 +4777,7 @@ impl SlimeEngine {
     }
 
     fn history_is_available(&self) -> bool {
-        self.preferences.history_completion && !self.preferences.private_mode
+        self.preferences.history_completion && !self.is_private()
     }
 
     fn contextual_history_surfaces_for_reading(
@@ -5217,7 +5245,7 @@ impl SlimeEngine {
         };
         history.extend(self.contextual_history_surfaces_for_reading(reading, None));
         let mut context = Vec::new();
-        if !self.preferences.private_mode
+        if !self.is_private()
             && let Some(previous_surface) = self.session_history.previous_surface()
         {
             self.installed_packs
@@ -5324,7 +5352,7 @@ impl SlimeEngine {
             self.record_conversion_history(&learning_reading, &committed);
         }
         let committed = self.with_edited_prefix(committed);
-        if !used_completion && !used_conversion {
+        if !used_completion && !used_conversion && !self.is_private() {
             // Live conversion is an implicit presentation decision, not an
             // explicit candidate choice. Learning it would let an unnoticed
             // mistake immediately override the confidence gate next time. It
@@ -5531,7 +5559,7 @@ impl SlimeEngine {
         let mut text = self.raw_tail_preedit();
         if self.sentence_model.is_some()
             && self.preferences.live_conversion
-            && !self.preferences.private_mode
+            && !self.is_private()
             && self.settled.is_none()
             && self.phase() == Phase::Composing
             && !self.live_preview_suppressed
@@ -5687,6 +5715,7 @@ impl SlimeEngine {
     }
 
     fn clear_composition(&mut self) {
+        self.composition_privacy = CompositionPrivacy::FollowPreferences;
         self.sentence_preview = None;
         self.held_preview = None;
         self.settled = None;
@@ -7310,7 +7339,7 @@ impl SlimeEngine {
         previous_surface: &str,
         reading: &str,
     ) -> Option<String> {
-        if self.preferences.private_mode {
+        if self.is_private() {
             return None;
         }
         let mut selected = None;
@@ -8002,7 +8031,7 @@ impl SlimeEngine {
     }
 
     fn record_history(&mut self, reading: &str, surface: &str) {
-        if self.preferences.private_mode {
+        if self.is_private() {
             self.session_history.reset_context();
             return;
         }
@@ -8054,7 +8083,7 @@ impl SlimeEngine {
 
     fn record_recent_live_selection(&mut self, reading: &str, surface: &str) {
         if !self.preferences.history_learning
-            || self.preferences.private_mode
+            || self.is_private()
             || reading.chars().count() < live_conversion::MINIMUM_PERSONALIZED_READING_CHARACTERS
             || !user_data::is_useful_history(reading, surface)
         {
@@ -8073,7 +8102,7 @@ impl SlimeEngine {
     }
 
     fn record_conversion_history(&mut self, reading: &str, surface: &str) {
-        if self.preferences.history_learning && !self.preferences.private_mode {
+        if self.preferences.history_learning && !self.is_private() {
             let confirmed_segments = if self.segments.is_empty() {
                 self.dictionary
                     .convert_n_best_with_surface_prefix(reading, surface, 1)
@@ -8170,7 +8199,7 @@ impl SlimeEngine {
     }
 
     fn record_completion_history(&mut self, prefix: &str, surface: &str) {
-        if self.preferences.private_mode {
+        if self.is_private() {
             self.session_history.reset_context();
             return;
         }
@@ -23572,6 +23601,40 @@ mod tests {
                 assert!(!engine.live_preview.as_ref().unwrap().sealable_bunsetsu);
             }
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn private_text_never_becomes_context_or_learning_when_security_changes() {
+        let directory = test_directory("private-boundary");
+        let mut engine = SlimeEngine::bundled_with_user_data(UserData::load(&directory));
+        let normal = EnginePreferences {
+            history_learning: true,
+            history_completion: true,
+            ..EnginePreferences::default()
+        };
+        let private = EnginePreferences {
+            private_mode: true,
+            ..normal
+        };
+        engine.set_preferences(private);
+        type_text(&mut engine, "nihongo");
+        engine.handle(InputEvent::Enter);
+        assert!(engine.session_history.previous_surface().is_none());
+
+        type_text(&mut engine, "niho");
+        engine.set_preferences(normal);
+        type_text(&mut engine, "ngo");
+        engine.handle(InputEvent::Space);
+        engine.handle(InputEvent::Enter);
+        assert!(engine.session_history.previous_surface().is_none());
+        assert!(!directory.join("history.tsv").exists());
+        assert!(!engine.is_private());
+
+        type_text(&mut engine, "nihongo");
+        engine.handle(InputEvent::Space);
+        engine.handle(InputEvent::Enter);
+        assert!(directory.join("history.tsv").is_file());
         fs::remove_dir_all(directory).unwrap();
     }
 

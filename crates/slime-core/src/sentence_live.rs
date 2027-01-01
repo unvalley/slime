@@ -486,7 +486,7 @@ impl SlimeEngine {
 
     fn can_preview_sentence(&self) -> bool {
         self.preferences.live_conversion
-            && !self.preferences.private_mode
+            && !self.is_private()
             && !self.live_preview_suppressed
             && self.settled.is_none()
             && self.transformed_surface.is_none()

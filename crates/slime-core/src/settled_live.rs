@@ -325,7 +325,7 @@ impl SlimeEngine {
 
     fn can_settle(&self) -> bool {
         self.preferences.live_conversion
-            && !self.preferences.private_mode
+            && !self.is_private()
             && self.phase() == Phase::Composing
             && !self.completion_selected
             && !self.live_preview_suppressed

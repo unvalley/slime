@@ -296,7 +296,9 @@ final class SlimeController: IMKInputController {
 
     @objc private func preferencesDidChange() {
         liveTask?.cancel()
+        cancelPendingCompletion()
         guard let inputClient = client() else {
+            appliedOptions = nil
             return
         }
         _ = synchronizeOptions(force: true, client: inputClient)
@@ -366,12 +368,19 @@ final class SlimeController: IMKInputController {
         force: Bool = false,
         client inputClient: (any IMKTextInput & NSObjectProtocol)? = nil
     ) -> Bool {
+        // Settings notifications force a reload. Recheck secure input on
+        // every keystroke even while the same marked text is being edited.
+        let secure = secureEventInputIsEnabled()
+        if !force, hasComposition,
+           appliedOptions?.privateMode == (secure || InputPrivacySession.isPrivate) {
+            return true
+        }
         let options = InputRuntimeOptions(
             liveConversion: IMEPreferences.liveConversion,
             historyCompletion: IMEPreferences.historyCompletion,
             historyLearning: IMEPreferences.historyLearning,
             dictionaryPacks: IMEPreferences.dictionaryPacks,
-            secureEventInput: secureEventInputIsEnabled(),
+            secureEventInput: secure,
             dateFormatMask: IMEPreferences.dateCandidateFormats,
             typoCorrectionEnabled: IMEPreferences.typoCorrectionEnabled
         )
@@ -414,9 +423,12 @@ final class SlimeController: IMKInputController {
         guard let inputClient = sender as? (any IMKTextInput & NSObjectProtocol) else {
             return false
         }
+        guard synchronizeOptions(client: inputClient), appliedOptions?.privateMode == false else {
+            return false
+        }
         let selectedRange = inputClient.selectedRange()
         guard selectedRange.location != NSNotFound,
-              selectedRange.length > 0,
+              (1...4096).contains(selectedRange.length),
               let selected = inputClient.attributedSubstring(from: selectedRange)?.string,
               !selected.isEmpty
         else {

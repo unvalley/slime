@@ -1,12 +1,57 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <title>Slime</title>
-  <g fill="#c2f622">
-    <path d="M27 767C61 722 7 674 94 526C183 375 349 233 514 237C704 241 861 373 949 631C970 691 962 709 995 756C1039 821 939 861 858 861C782 861 755 843 707 844C622 845 585 894 486 891C385 888 354 837 280 841C210 845 91 894 32 823C17 805 10 789 27 767Z"/>
+  <defs>
+    <radialGradient id="jelly" gradientUnits="userSpaceOnUse" cx="503" cy="709" r="474">
+      <stop stop-color="#cfff52" stop-opacity=".74"/>
+      <stop offset=".59" stop-color="#e3ff94" stop-opacity=".84"/>
+      <stop offset=".84" stop-color="#daff70" stop-opacity=".88"/>
+      <stop offset=".97" stop-color="#b4ef20" stop-opacity=".98"/>
+      <stop offset="1" stop-color="#dbff75"/>
+    </radialGradient>
+    <linearGradient id="edge" x2="0" y2="1">
+      <stop stop-color="#a0d724"/>
+      <stop offset=".48" stop-color="#baff38"/>
+      <stop offset="1" stop-color="#9acd19"/>
+    </linearGradient>
+    <linearGradient id="base" x2="0" y2="1">
+      <stop stop-color="#8ecb08" stop-opacity=".62"/>
+      <stop offset=".5" stop-color="#b1ed1d" stop-opacity=".55"/>
+      <stop offset=".8" stop-color="#edff98" stop-opacity=".93"/>
+      <stop offset="1" stop-color="#93d314"/>
+    </linearGradient>
+    <linearGradient id="drop" x1="0" y1="0" x2=".52" y2=".48">
+      <stop stop-color="#acdf14"/>
+      <stop offset=".59" stop-color="#cefa47"/>
+      <stop offset="1" stop-color="#e4ff80" stop-opacity=".83"/>
+    </linearGradient>
+    <linearGradient id="refraction" x1=".2" y1="0" x2=".6" y2="1">
+      <stop offset=".47" stop-color="#f8ffda" stop-opacity=".31"/>
+      <stop offset="1" stop-color="#deff76" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bubble" x2="0" y2="1">
+      <stop stop-color="#8abb0e" stop-opacity=".75"/>
+      <stop offset=".7" stop-color="#daff75" stop-opacity=".2"/>
+      <stop offset="1" stop-color="white" stop-opacity=".85"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#jelly)" stroke="url(#edge)" stroke-width="5" d="M27 767C61 722 7 674 94 526C183 375 349 233 514 237C704 241 861 373 949 631C970 691 962 709 995 756C1039 821 939 861 858 861C782 861 755 843 707 844C622 845 585 894 486 891C385 888 354 837 280 841C210 845 91 894 32 823C17 805 10 789 27 767Z"/>
+  <g fill="url(#drop)" stroke="url(#edge)" stroke-width="5">
     <path d="M795 265C776 246 800 212 840 173C865 149 890 138 909 158C934 183 898 217 872 241C843 267 812 283 795 265Z"/>
     <path d="M865 326C846 306 877 267 909 235C942 202 971 190 990 210C1011 234 978 270 943 300C913 326 882 344 865 326Z"/>
   </g>
-  <path fill="#a6d615" d="M27 767C108 865 220 766 311 780C391 787 414 834 510 831C603 829 640 778 733 790C787 797 802 819 884 809C942 802 969 779 995 756C1039 821 939 861 858 861C782 861 755 843 707 844C622 845 585 894 486 891C385 888 354 837 280 841C210 845 91 894 32 823C17 805 10 789 27 767Z"/>
-  <path fill="#fff6b4" d="M240 440C213 414 303 342 375 315C405 303 438 296 446 315C454 334 431 349 413 353C355 366 303 401 273 434C262 446 249 450 240 440Z"/>
+  <path fill="url(#refraction)" d="M47 741C260 618 688 743 900 542C943 615 943 708 973 752C865 848 804 742 656 782C494 834 477 809 352 769C236 731 126 838 47 741Z"/>
+  <path fill="url(#base)" d="M27 767C108 865 220 766 311 780C391 787 414 834 510 831C603 829 640 778 733 790C787 797 802 819 884 809C942 802 969 779 995 756C1039 821 939 861 858 861C782 861 755 843 707 844C622 845 585 894 486 891C385 888 354 837 280 841C210 845 91 894 32 823C17 805 10 789 27 767Z"/>
+  <g fill="none" stroke="white" stroke-linecap="round" stroke-width="6" opacity=".8">
+    <path d="M37 775C106 851 224 765 311 780C391 787 414 834 510 831C603 829 640 778 733 790C787 797 802 819 884 809Q944 803 983 767"/>
+    <path d="M107 846Q154 852 221 836M410 862Q490 893 574 865M828 843Q912 852 954 822"/>
+    <path d="M812 214Q842 171 874 160M884 268Q916 226 949 214"/>
+  </g>
+  <path fill="white" opacity=".95" d="M240 440C213 414 303 342 375 315C405 303 438 296 446 315C454 334 431 349 413 353C355 366 303 401 273 434C262 446 249 450 240 440Z"/>
+  <g fill="url(#bubble)" stroke="#a8d435" stroke-width="2">
+    <circle cx="171" cy="675" r="11"/>
+    <circle cx="227" cy="638" r="17"/>
+  </g>
+  <path fill="none" stroke="white" stroke-linecap="round" stroke-width="6" d="M165 671q2-4 7-4M217 632q4-8 12-6"/>
   <g fill="#1b1c14" transform="rotate(-3 647 490)">
     <ellipse cx="556" cy="490" rx="22" ry="31"/>
     <ellipse cx="738" cy="490" rx="22" ry="31"/>

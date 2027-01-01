@@ -66,7 +66,7 @@ impl Table {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
         let file = options.open(path).ok()?;
         let meta = file.metadata().ok()?;
@@ -210,6 +210,19 @@ mod macos {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn snapshot_refuses_a_link_even_to_a_valid_table() {
+        let dir = macos::PrivateDir::new().unwrap();
+        let path = dir.0.join("model");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(SentenceModel::MAGIC).unwrap();
+        file.set_len(SentenceModel::SIZE as u64).unwrap();
+        let link = dir.0.join("alias");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(SentenceModel::open(&link).is_none());
+        std::fs::remove_file(link).unwrap();
+    }
 
     #[test]
     fn cached_snapshot_survives_truncation_and_preserves_ranker_validation() {

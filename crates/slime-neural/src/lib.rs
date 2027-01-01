@@ -148,8 +148,16 @@ impl Rescorer {
         })
     }
 
-    /// Parse the GGUF directory without initializing Metal. Only a real
-    /// scoring request needs to allocate a backend or load tensor data.
+    /// Initialize the process-wide device registry on the loader thread.
+    /// No tensor data, inference context or model handle survives this step.
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn prepare_device() -> bool {
+        send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
+        LlamaBackend::init().is_ok()
+    }
+
+    /// Parse the GGUF directory without loading tensor data.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn has_model_metadata(model_path: &Path) -> bool {

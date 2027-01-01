@@ -356,22 +356,56 @@ static NEURAL_SERVICE: OnceLock<Mutex<Option<PreparedModel>>> = OnceLock::new();
 #[cfg(all(feature = "neural", target_os = "macos"))]
 static MODEL_ACTIVITY: std::sync::Condvar = std::sync::Condvar::new();
 
+// Metal reloads the weights after an idle period. Reject an unexpected
+// replacement instead of combining new weights with the old sentence table.
+#[cfg(all(feature = "neural", target_os = "macos"))]
+#[derive(Eq, PartialEq)]
+struct ModelFile {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+#[cfg(all(feature = "neural", target_os = "macos"))]
+impl ModelFile {
+    fn inspect(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
 #[cfg(feature = "neural")]
 struct PreparedModel {
     active: Option<NeuralService>,
     #[cfg(target_os = "macos")]
     last_use: std::time::Instant,
+    #[cfg(target_os = "macos")]
+    source: ModelFile,
 }
 
 #[cfg(feature = "neural")]
 impl PreparedModel {
     fn prepare(path: &Path) -> Option<Self> {
-        // Parse the GGUF directory without starting Metal. Full tensor
+        // Initialize the device only after checking the GGUF directory. Full tensor
         // validation happens when scoring first needs the weights.
         #[cfg(target_os = "macos")]
         {
-            slime_neural::Rescorer::has_model_metadata(path).then(|| Self {
+            let source = ModelFile::inspect(path)?;
+            (slime_neural::Rescorer::has_model_metadata(path)
+                && slime_neural::Rescorer::prepare_device())
+            .then(|| Self {
                 active: None,
+                source,
                 last_use: std::time::Instant::now(),
             })
         }
@@ -389,13 +423,18 @@ impl PreparedModel {
     fn acquire(&mut self) -> Option<&NeuralService> {
         if self.active.is_none() {
             let path = NEURAL_MODEL_PATH.get()?;
+            #[cfg(target_os = "macos")]
+            if ModelFile::inspect(path).as_ref() != Some(&self.source) {
+                NEURAL_LOAD_FAILED.store(true, Ordering::Release);
+                return None;
+            }
             let rescorer =
                 slime_neural::Rescorer::load_bounded(path, NEURAL_MAX_PARALLEL_CANDIDATES, 1_024);
             let Ok(rescorer) = rescorer else {
                 NEURAL_LOAD_FAILED.store(true, Ordering::Release);
                 return None;
             };
-            // Only now has llama.cpp installed Metal's process destructors.
+            // Register after the first model load and all backend destructors.
             if !register_neural_exit_handler() {
                 NEURAL_LOAD_FAILED.store(true, Ordering::Release);
                 return None;
@@ -3066,6 +3105,23 @@ mod tests {
             contrasted[5].as_secs_f64() * 1_000.0,
             contrasted[5].saturating_sub(contextual[5]).as_secs_f64() * 1_000.0,
         );
+    }
+
+    #[cfg(all(feature = "neural", target_os = "macos"))]
+    #[test]
+    fn model_identity_rejects_links_and_replaced_files() {
+        let dir = std::env::temp_dir().join(format!("slime-model-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("model");
+        let link = dir.join("alias");
+        std::fs::write(&path, b"first").unwrap();
+        let source = super::ModelFile::inspect(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(super::ModelFile::inspect(&link).is_none());
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(super::ModelFile::inspect(&path) != Some(source));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "neural")]

@@ -92,9 +92,18 @@ impl SlimeEngine {
                     &reading[kana.len()..kana.len() + 'の'.len_utf8() + particle.len_utf8()];
                 menu.retain(|s| s.contains(chain));
             }
-            if let Some(verb) = verb {
+            // A visible noun followed by の is also a boundary. Do not
+            // offer a name that replaces it (伊藤の → 井藤ノノハ).
+            let anchor = verb.or_else(|| {
+                displayed.filter(|head| {
+                    suffix.is_empty()
+                        && head.contains(super::is_live_converted_character)
+                        && self.dictionary.has_exact_entry(kana, head)
+                })
+            });
+            if let Some(head) = anchor {
                 menu.retain(|s| {
-                    s.strip_prefix(verb)
+                    s.strip_prefix(head)
                         .is_some_and(|tail| tail.starts_with('の'))
                 });
                 return;
@@ -102,7 +111,8 @@ impl SlimeEngine {
         }
         if self.romaji.pending().is_empty() && self.dictionary.ends_completion_verb(reading, shown)
         {
-            menu.retain(|s| s.starts_with(shown));
+            // Wait for the first key of a following word (教わる → 教わる側).
+            menu.clear();
         }
     }
 
@@ -244,6 +254,26 @@ mod tests {
             e.handle(InputEvent::Space);
             assert_eq!(e.snapshot().preedit, expected);
         }
+    }
+
+    #[test]
+    fn automatic_menus_keep_the_displayed_noun_and_particle() {
+        for (keys, lead) in [
+            ("itouno", "伊藤の"),
+            ("itounon", "伊藤の"),
+            ("kurasuno", "クラスの"),
+            ("aisuno", "アイスの"),
+        ] {
+            let e = engine("", keys);
+            let snapshot = e.snapshot();
+            assert!(snapshot.preedit.starts_with(lead), "{keys}: {snapshot:?}");
+            assert!(
+                snapshot.candidates.iter().all(|w| w.starts_with(lead)),
+                "{keys}: {snapshot:?}"
+            );
+        }
+        let e = engine("", "osowaru");
+        assert_eq!(e.snapshot().candidates, Vec::<String>::new());
     }
 
     #[test]

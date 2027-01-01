@@ -14,6 +14,7 @@ fn next_live_generation() -> u64 {
     NEXT_LIVE_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
+mod committed_completion;
 mod date_time_candidates;
 mod dictionary_packs;
 mod domain_dictionaries;
@@ -23,6 +24,7 @@ mod grammar;
 mod hokan;
 mod homophones;
 mod live_conversion;
+mod predicate;
 mod sentence_live;
 mod session_history;
 pub use sentence_live::SentenceModel;
@@ -5319,6 +5321,7 @@ impl SlimeEngine {
         // literal suffix, and Enter must commit exactly what was visible.
         let displayed = self.tail_preedit();
         let prefix_len = self.reading.len();
+        let pending = self.romaji.pending().to_owned();
         self.reading.push_str(&self.romaji.flush());
         let used_conversion = matches!(
             self.candidate_kind,
@@ -5343,7 +5346,7 @@ impl SlimeEngine {
 
         let reading = self.reading.clone();
         if used_completion {
-            self.record_completion_history(&reading[..prefix_len], &committed);
+            self.record_completion_history(&reading[..prefix_len], &pending, &committed);
         } else if used_conversion {
             let learning_reading = self.selected_learning_reading().to_owned();
             if used_explicit_whole_phrase_choice {
@@ -7843,7 +7846,12 @@ impl SlimeEngine {
             &self.resolved_reading()
         };
         if automatic {
-            if expressions::exact(reading).is_some() {
+            if expressions::exact(reading).is_some()
+                || self.live_preview.as_ref().is_some_and(|p| {
+                    p.checkpoint_kind == LiveCheckpointKind::Contextual
+                        && (shown.ends_with("たい") || shown.ends_with("ます"))
+                })
+            {
                 return true;
             }
             hokan::filter_suggestions(reading, &shown, suggestions);
@@ -7936,6 +7944,44 @@ impl SlimeEngine {
             .then_some(surface)
     }
 
+    fn add_contextual_completions(&self, suggestions: &mut Vec<String>) {
+        if let Some((previous_reading, previous_surface)) = self.session_history.previous_commit() {
+            for surface in self.user_data.contextual_completion_surfaces(
+                previous_reading,
+                previous_surface,
+                &self.reading,
+                9,
+            ) {
+                push_unique(suggestions, surface.to_owned());
+            }
+        }
+        // A learned anchor can span several commits (変換 + の).
+        if suggestions.is_empty()
+            && let Some(previous_surface) = self.session_history.previous_surface()
+            && self
+                .session_history
+                .previous_commit()
+                .is_none_or(|(_, last)| last != previous_surface)
+        {
+            for surface in self
+                .user_data
+                .contextual_completion_surfaces_for_external_surface(
+                    previous_surface,
+                    &self.reading,
+                    9,
+                )
+            {
+                push_unique(suggestions, surface.to_owned());
+            }
+        }
+        if suggestions.is_empty()
+            && let Some((_, surface)) =
+                self.committed_completion(&self.reading, self.romaji.pending())
+        {
+            suggestions.push(surface);
+        }
+    }
+
     fn refresh_completion_actions(&mut self, include_preedit: bool) -> Vec<SlimeAction> {
         let had_completions = self.candidate_kind == Some(CandidateKind::Completion);
         if self.phase() == Phase::Converting {
@@ -7957,29 +8003,7 @@ impl SlimeEngine {
                     self.live_preview.as_ref(),
                 );
             }
-            if let Some((previous_reading, previous_surface)) =
-                self.session_history.previous_commit()
-            {
-                for surface in self.user_data.contextual_completion_surfaces(
-                    previous_reading,
-                    previous_surface,
-                    &self.reading,
-                    9,
-                ) {
-                    push_unique(&mut suggestions, surface.to_owned());
-                }
-            } else if let Some(previous_surface) = self.session_history.previous_surface() {
-                for surface in self
-                    .user_data
-                    .contextual_completion_surfaces_for_external_surface(
-                        previous_surface,
-                        &self.reading,
-                        9,
-                    )
-                {
-                    push_unique(&mut suggestions, surface.to_owned());
-                }
-            }
+            self.add_contextual_completions(&mut suggestions);
             for surface in self.user_data.completion_surfaces(&self.reading, 9) {
                 push_unique(&mut suggestions, surface);
                 if suggestions.len() == 9 {
@@ -8016,6 +8040,12 @@ impl SlimeEngine {
                 .is_some_and(|e| e.reading.starts_with(&self.reading))
         {
             Dictionary::prefer_frequent_spelling(&mut suggestions, "");
+            if let (Some(left), _) = self.conversion_contexts(None) {
+                Dictionary::prefer_committed_context(
+                    &mut suggestions,
+                    left.trim_end_matches([' ', '　']),
+                );
+            }
         }
         let mut actions = Vec::with_capacity(2);
         if suggestions.is_empty() {
@@ -8208,7 +8238,7 @@ impl SlimeEngine {
         None
     }
 
-    fn record_completion_history(&mut self, prefix: &str, surface: &str) {
+    fn record_completion_history(&mut self, prefix: &str, pending: &str, surface: &str) {
         if self.is_private() {
             self.session_history.reset_context();
             return;
@@ -8219,11 +8249,12 @@ impl SlimeEngine {
         }
         let Some(reading) = self.user_data.promote_completion(prefix, surface) else {
             // Never learn the typed prefix as a reading of a longer word.
-            if let Some((reading, word)) = expressions::suggestion(prefix, "")
-                && word == surface
+            if let Some((full, word)) = self.committed_completion(prefix, pending).or_else(|| {
+                expressions::suggestion(prefix, "").map(|(r, w)| (r.to_owned(), w.to_owned()))
+            }) && word == surface
             {
-                self.user_data.record(reading, surface);
-                self.session_history.record_commit(reading, surface);
+                self.user_data.record(&full, surface);
+                self.session_history.record_commit(&full, surface);
                 return;
             }
             if let Some(entry) = self

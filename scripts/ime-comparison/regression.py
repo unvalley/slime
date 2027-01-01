@@ -113,6 +113,26 @@ def check_homophones(engine):
     print(2 * len(phrases), "contextual homophone conversions passed")
 
 
+def check_committed_context(engine):
+    # The marked range starts after the committed object or particle.
+    checks = [
+        ("写真を", "noset", "nosetai", "載せたい"),
+        ("車に", "noseta", "nosetai", "乗せたい"),
+        ("本を", "kait", "kaitai", "買いたい"),
+        ("犬を", "kait", "kaitai", "飼いたい"),
+        ("コードを", "kakita", "kakitai", "書きたい"),
+        ("絵を", "kakita", "kakitai", "描きたい"),
+        ("変換の", "seid", "seido", "精度"),
+        ("入力の", "hoka", "hokan", "補完"),
+    ]
+    for left, partial, keys, expected in checks:
+        menu = engine.replay(partial, left=left, candidates=True, tab=True)
+        observed = engine.replay(keys, left=left)
+        if menu[:1] != [expected] or observed != (expected, expected):
+            raise AssertionError((left, keys, expected, menu, observed))
+    print(len(checks), "committed context checks passed")
+
+
 def check_phonetic_tails(engine):
     # Score the high-accuracy path at each key. Checking Space alone misses
     # a stale katakana prefix, including after an explicit second n.
@@ -288,6 +308,7 @@ def main():
     check_phrases(current)
     check_live_context(current)
     check_homophones(current)
+    check_committed_context(current)
     check_phonetic_tails(current)
     check_live_tail_continuity(current)
     check_word_pairs(current)

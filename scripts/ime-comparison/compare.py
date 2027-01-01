@@ -45,6 +45,7 @@ class Slime:
         self.free = bind("buffer_destroy", None, Buffer)
         self.options = bind("set_options_v3", Buffer, p, b, b, b, u)
         self.process = bind("process", Buffer, p, u, u)
+        self.set_left = bind("set_external_left_context", u, p, c.c_char_p, c.c_size_t)
 
         self.model = model
         if model:
@@ -81,10 +82,14 @@ class Slime:
             self.destroy(handle)
             raise
 
-    def replay(self, keys, tab=False, candidates=False, *, space_candidates=False):
+    def replay(self, keys, tab=False, candidates=False, *, space_candidates=False, left=""):
         handle = self.create()
         try:
             self.read(self.options(handle, True, True, False, 7))
+            if left:
+                data = left.encode()
+                if self.set_left(handle, data, len(data)) != 0:
+                    raise RuntimeError("Could not set committed context")
             for key in keys:
                 actions = self.read(self.process(handle, 0, ord(key)))
             if space_candidates:

@@ -119,6 +119,16 @@ for suite in pud context-pud; do
 done
 ```
 
+### 確定後の補完
+
+`committed.py` は GSD の dev・test と PUD の test を使う。直前の文節を確定済みの文字列として渡し、次の名詞だけを末尾2文字の手前まで入力する。第1候補をTabで確定できること、候補を表示した割合、そのうち第1候補が正解した割合、全件での上位3件の正解数を確認する。単語を最後まで入力した時点での候補表示も別に数える。前回のTSVを渡すと、第1候補または上位3件の正解が消えた場合や入力完了時の候補表示が新たに発生した場合に失敗する。
+
+```sh
+python3 scripts/ime-comparison/committed.py --bundle "$PREVIOUS_APP" --output target/before.tsv
+python3 scripts/ime-comparison/committed.py --bundle target/macos/Slime.app \
+  --baseline-tsv target/before.tsv --output target/after.tsv
+```
+
 `deletion.py` は入力途中と入力後の表示から空になるまで Delete を繰り返し、毎回末尾の1文字だけが消え、意図しない確定がないことを確認する。結合文字の境界、削除後の追加入力、変換し直した結果の確定はRustテストで検証する。
 
 ## 入力途中の回帰チェック

@@ -160,7 +160,7 @@ pub(super) fn pending_homophone(left: &str, partial: &str) -> bool {
     })
 }
 
-const HEADS: &[&str] = &["せいど", "かんじ", "こうじょう", "てんとう"];
+pub(super) const HEADS: &[&str] = &["せいど", "かんじ", "こうじょう", "てんとう"];
 
 // Reuse the same left-context evidence inside a single composition.
 // Only replace a complete final segment after a confirmed boundary.
@@ -284,14 +284,16 @@ pub(super) fn resolve(
             contextual: false,
         });
     }
-    hokan::resolve(dictionary, reading, left, right).or_else(|| {
-        collocation(dictionary, reading, left, right)
-            .or_else(|| trailing_word(dictionary, reading))
-            .map(|surface| Choice {
-                surface,
-                contextual: true,
-            })
-    })
+    super::predicate::resolve(dictionary, reading, left, right)
+        .or_else(|| hokan::resolve(dictionary, reading, left, right))
+        .or_else(|| {
+            collocation(dictionary, reading, left, right)
+                .or_else(|| trailing_word(dictionary, reading))
+                .map(|surface| Choice {
+                    surface,
+                    contextual: true,
+                })
+        })
 }
 
 impl SlimeEngine {
@@ -312,17 +314,23 @@ impl SlimeEngine {
             return Some(format!("{}か", last.surface));
         }
         let (left, right) = self.conversion_contexts(None);
-        let choice =
-            resolve(&self.dictionary, reading, left.unwrap_or_default(), right).or_else(|| {
-                super::expressions::partial(reading)
-                    .or_else(|| {
-                        super::expressions::extend_tail(reading, self.live_preview.as_ref()?)
-                    })
-                    .map(|surface| Choice {
-                        surface,
-                        contextual: false,
-                    })
-            })?;
+        let left = left.unwrap_or_default();
+        let choice = if right.is_empty() && super::predicate::ambiguous_stem(reading, left) {
+            Some(Choice {
+                surface: reading.to_owned(),
+                contextual: false,
+            })
+        } else {
+            resolve(&self.dictionary, reading, left, right)
+        }
+        .or_else(|| {
+            super::expressions::partial(reading)
+                .or_else(|| super::expressions::extend_tail(reading, self.live_preview.as_ref()?))
+                .map(|surface| Choice {
+                    surface,
+                    contextual: false,
+                })
+        })?;
         if self
             .user_data
             .exact_dictionary_surfaces(reading)

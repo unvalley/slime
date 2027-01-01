@@ -42,6 +42,42 @@ fn spelling_frequency(word: &str) -> u16 {
 }
 
 impl super::Dictionary {
+    /// The committed lead is outside the marked range. Reorder only the
+    /// visible shortlist, without opening a menu or extending a whole word.
+    pub fn prefer_committed_context(menu: &mut [String], lead: &str) {
+        if DATA.is_empty()
+            || menu.len() < 2
+            || !lead.ends_with(['の', 'を', 'に', 'で', 'と', 'は', 'が', 'や'])
+        {
+            return;
+        }
+        let Some(context) = context_vector(lead) else {
+            return;
+        };
+        let first = &menu[0];
+        let base = vector(first);
+        let threshold = 260.max(base.map_or(0, |v| similarity(context, v)) + 120);
+        let best = menu
+            .iter()
+            .take(3)
+            .enumerate()
+            .skip(1)
+            .filter(|(_, word)| {
+                // Missing vectors for alternative kana spellings are not
+                // evidence against the more frequent spelling.
+                !word.starts_with(first.as_str())
+                    && (base.is_some()
+                        || !super::is_full_katakana_surface(first)
+                        || !super::is_full_katakana_surface(word))
+            })
+            .filter_map(|(i, word)| Some((i, similarity(context, vector(word)?))))
+            .filter(|&(_, score)| score >= threshold)
+            .max_by_key(|&(_, score)| score);
+        if let Some((i, _)) = best {
+            menu[..=i].rotate_right(1);
+        }
+    }
+
     #[must_use]
     pub fn strong_loanword_extension(&self, prefix: &str, word: &str) -> bool {
         if word.len() < prefix.len() + 2 * 'ア'.len_utf8()

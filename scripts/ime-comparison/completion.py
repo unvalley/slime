@@ -13,7 +13,7 @@ PUD = ROOT / "target/evaluation/ud-japanese-pud/r2.18/ja_pud-ud-test.conllu"
 PUD_SHA = "7ac51383189bdf5513102f9f8ac7ee1b967d5449f8c2dc1a9108fa21a8f1a688"
 
 
-def corpus(source, checksum, context=False, *, finished=False, all_scripts=False, leads=None):
+def corpus(source, checksum, context=False, *, finished=False, all_scripts=False, leads=None, committed=False):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != checksum:
         raise ValueError("Unexpected UD release")
@@ -47,12 +47,13 @@ def corpus(source, checksum, context=False, *, finished=False, all_scripts=False
             if not context and len(reading) >= 6:
                 pairs.add((reading, surface))
             elif context and len(reading) >= 5 and preceding and preceding[-1][2] == "ADP":
-                # The preceding bunsetsu and particle are part of the target.
-                # Never splice in a hand-picked lead or supply a gold conversion.
+                # Replay the whole bunsetsu unless the test explicitly
+                # places the caret after an already committed lead.
                 lead = "".join(t[0] for t in preceding)
                 expected = "".join(t[1] for t in preceding)
                 if len(preceding) >= 2 and len(lead) <= 16:
-                    pair = (lead + reading, expected + surface)
+                    pair = ((expected, reading, surface) if committed
+                            else (lead + reading, expected + surface))
                     pairs.add(pair)
                     if leads is not None:
                         leads[pair] = expected

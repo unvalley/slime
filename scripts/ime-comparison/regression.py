@@ -133,6 +133,35 @@ def check_committed_context(engine):
     print(len(checks), "committed context checks passed")
 
 
+def check_loanwords(engine):
+    for left, keys, expected in [
+        ("フランスは", "kameru", "カメルーン"),
+        ("競争するための", "hyu-mano", "ヒューマノイド"),
+    ]:
+        menu = engine.replay(keys, left=left, tab=True, candidates=True)
+        if menu[:1] != [expected]:
+            raise AssertionError((left, keys, menu))
+    for start, lead, end, result in [
+        ("sonodezain", "その", "wo", "を"),
+        ("imadezain", "今", "wo", "を"),
+        ("purojekutonodezain", "プロジェクトの", "wo", "を"),
+        ("konodezain", "この", "wokyouyuusuru", "を共有する"),
+        ("mazudezain", "まず", "wokaku", "を書く"),
+        ("atarashiidezain", "新しい", "wotsukuru", "を作る"),
+    ]:
+        full = start + "dokku" + end
+        frames = trace(engine, full)[len(start):len(start) + 5]
+        if frames != [lead + "デザイン" + t for t in ("d", "ド", "ドk", "ドッk", "ドック")]:
+            raise AssertionError((full, frames))
+        target = lead + "デザインドック"
+        menu = engine.replay(start + "dokk", tab=True, candidates=True)
+        if menu[:1] != [target] or engine.replay(start + "d", candidates=True):
+            raise AssertionError((start, menu))
+        observed = engine.replay(full)
+        if observed != (target + result, target + result):
+            raise AssertionError((full, observed))
+
+
 def check_potential_verbs(engine):
     verbs = [
         ("さわれる", "触れる"), ("たたける", "叩ける"), ("はおれる", "羽織れる"),
@@ -339,6 +368,7 @@ def main():
     check_live_context(current)
     check_homophones(current)
     check_committed_context(current)
+    check_loanwords(current)
     check_potential_verbs(current)
     check_phonetic_tails(current)
     check_live_tail_continuity(current)

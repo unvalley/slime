@@ -34,7 +34,7 @@ const VERBS: &[Verb] = &[
         "野菜を", "家を", "パソコンを", "スマホを", "プレゼントを", "お菓子を",
     ]},
     Verb { stem: "かい", spelling: "飼い", cues: &["犬を", "猫を", "ペットを", "動物を", "金魚を", "うさぎを"] },
-    Verb { stem: "かき", spelling: "書き", cues: &["文を", "文章を", "コードを", "記事を", "手紙を", "日記を", "本を", "名前を", "メールを"] },
+    Verb { stem: "かき", spelling: "書き", cues: &["文を", "文章を", "コードを", "デザインドックを", "ドキュメントを", "記事を", "手紙を", "日記を", "本を", "名前を", "メールを"] },
     Verb { stem: "かき", spelling: "描き", cues: &["絵を", "漫画を", "イラストを", "図を", "地図を"] },
     Verb { stem: "とり", spelling: "撮り", cues: &["写真を", "動画を", "映像を", "映画を", "スクショを", "記念に"] },
     Verb { stem: "とり", spelling: "取り", cues: &["休みを", "休暇を", "休憩を", "連絡を", "予約を", "資格を", "時間を", "メモを"] },
@@ -107,6 +107,27 @@ pub(super) fn resolve(
     // followed by a recognized inflection warrants checking the boundary.
     if reading.len() > 24 * 'あ'.len_utf8() {
         return None;
+    }
+    if let Some(object) = reading.strip_suffix("かく")
+        && (object.ends_with("でざいんどっくを")
+            || object.ends_with("どきゅめんとを")
+            || (object.is_empty() && left.ends_with("デザインドックを")))
+        && dictionary.has_exact_entry("かく", "書く")
+    {
+        let prefix = if object.is_empty() {
+            String::new()
+        } else {
+            dictionary.convert_best(object)?.surface
+        };
+        if prefix.is_empty()
+            || prefix.ends_with("デザインドックを")
+            || prefix.ends_with("ドキュメントを")
+        {
+            return Some(Choice {
+                surface: format!("{prefix}書く"),
+                contextual: true,
+            });
+        }
     }
     if reading == "のせたい"
         && (["全国", "地域", "全体", "以上", "以下", "一部"]

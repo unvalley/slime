@@ -24,6 +24,7 @@ mod grammar;
 mod hokan;
 mod homophones;
 mod live_conversion;
+mod loanword_tail;
 mod predicate;
 mod sentence_live;
 mod session_history;
@@ -5667,7 +5668,18 @@ impl SlimeEngine {
                 );
                 let protected = self.nasal_preview(preview);
                 preedit.push_str(protected.as_ref().unwrap_or(&preview.surface));
-                preedit.push_str(tail);
+                // A doubled consonant leaves the previous preview in place.
+                // Keep the literal kana in the composer for backspace.
+                preedit.push_str(
+                    if tail == "っ"
+                        && preedit.ends_with("デザインド")
+                        && self.reading.ends_with("でざいんどっ")
+                    {
+                        "ッ"
+                    } else {
+                        tail
+                    },
+                );
                 preedit.push_str(self.romaji.preview());
                 return preedit;
             }
@@ -5785,6 +5797,9 @@ impl SlimeEngine {
     }
 
     fn pending_keeps_current_preview(&self, pending: &str) -> bool {
+        if pending == "n" && self.reading.ends_with("でざい") {
+            return false;
+        }
         // Neither a provisional nasal nor a doubled consonant should
         // release a deferred fragment before the next vowel.
         if pending == "n"

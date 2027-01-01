@@ -321,7 +321,8 @@ impl SlimeEngine {
                 contextual: false,
             })
         } else {
-            resolve(&self.dictionary, reading, left, right)
+            self.loanword_preview(reading)
+                .or_else(|| resolve(&self.dictionary, reading, left, right))
         }
         .or_else(|| {
             super::expressions::partial(reading)

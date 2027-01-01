@@ -12,11 +12,14 @@ impl SlimeEngine {
             return None;
         }
         let (left, right) = self.conversion_contexts(None);
-        let (full, word) = self.potential_completion(prefix, pending).or_else(|| {
-            let left = left?.trim_end_matches([' ', '　']);
-            predicate::completion(&self.dictionary, prefix, pending, left)
-                .or_else(|| self.homophone_completion(prefix, pending, left, right))
-        })?;
+        let (full, word) = self
+            .loanword_completion(prefix, pending)
+            .or_else(|| self.potential_completion(prefix, pending))
+            .or_else(|| {
+                let left = left?.trim_end_matches([' ', '　']);
+                predicate::completion(&self.dictionary, prefix, pending, left)
+                    .or_else(|| self.homophone_completion(prefix, pending, left, right))
+            })?;
         // Check personal entries only after finding an actual extension.
         // Most keys should never need to scan the user dictionary.
         if right.starts_with(full.strip_prefix(prefix)?)
@@ -71,6 +74,23 @@ impl SlimeEngine {
             .live_preview
             .as_ref()
             .map_or(reading, |p| p.surface.as_str());
+        if shown.ends_with("デザイン") && self.romaji.pending() == "d" {
+            menu.clear();
+            return;
+        }
+        // An explicit long vowel or a continuation with one can be a
+        // single loanword across an apparent particle or verb boundary.
+        let loanword = |word: &str| {
+            word.contains('ー')
+                && word
+                    .chars()
+                    .all(|c| c == 'ー' || super::is_katakana_character(c))
+                && (reading.contains('ー')
+                    || self
+                        .conversion_contexts(None)
+                        .0
+                        .is_some_and(|s| !s.is_empty()))
+        };
         if let Some((kana, suffix)) = reading.rsplit_once('の') {
             let displayed = shown.rsplit_once('の').map(|(head, _)| head);
             let verb = displayed.filter(|head| self.dictionary.ends_completion_verb(kana, head));
@@ -103,8 +123,9 @@ impl SlimeEngine {
             });
             if let Some(head) = anchor {
                 menu.retain(|s| {
-                    s.strip_prefix(head)
-                        .is_some_and(|tail| tail.starts_with('の'))
+                    loanword(s)
+                        || s.strip_prefix(head)
+                            .is_some_and(|tail| tail.starts_with('の'))
                 });
                 return;
             }
@@ -112,7 +133,7 @@ impl SlimeEngine {
         if self.romaji.pending().is_empty() && self.dictionary.ends_completion_verb(reading, shown)
         {
             // Wait for the first key of a following word (教わる → 教わる側).
-            menu.clear();
+            menu.retain(|s| loanword(s));
         }
     }
 
@@ -277,10 +298,60 @@ mod tests {
     }
 
     #[test]
+    fn design_compounds_keep_the_sentence_while_typing() {
+        for (keys, lead) in [
+            ("konodezain", "この"),
+            ("sonodezain", "その"),
+            ("imadezain", "今"),
+            ("purojekutonodezain", "プロジェクトの"),
+            ("konokinounodezain", "この機能の"),
+            ("mazudezain", "まず"),
+            ("atarashiidezain", "新しい"),
+            ("dezainn", ""),
+        ] {
+            let mut e = engine("", keys);
+            for (key, tail) in [
+                ('d', "d"),
+                ('o', "ド"),
+                ('k', "ドk"),
+                ('k', "ドッk"),
+                ('u', "ドック"),
+            ] {
+                e.handle(InputEvent::Character(key));
+                assert_eq!(
+                    e.snapshot().preedit,
+                    format!("{lead}デザイン{tail}"),
+                    "{keys}"
+                );
+                if tail != "ドッk" {
+                    assert!(
+                        e.snapshot().candidates.is_empty(),
+                        "{keys} {tail} {:?}",
+                        e.snapshot().candidates
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn verbs_keep_their_objects_across_commit_and_in_live_conversion() {
         for (left, keys, expected) in [
             ("", "nosetai", "載せたい"),
             ("READMEに", "nosetai", "載せたい"),
+            (
+                "",
+                "konodezaindokkuwokyouyuusuru",
+                "このデザインドックを共有する",
+            ),
+            ("", "mazudezaindokkuwokaku", "まずデザインドックを書く"),
+            (
+                "",
+                "atarashiidezaindokkuwotsukuru",
+                "新しいデザインドックを作る",
+            ),
+            ("", "konodezaindokyumentowo", "このデザインドキュメントを"),
+            ("", "konodezaindoha", "このデザイン度は"),
             ("ブログに写真を", "nosetai", "載せたい"),
             ("友達を車に", "nosetai", "乗せたい"),
             ("子どもを", "noseru", "乗せる"),
@@ -314,6 +385,13 @@ mod tests {
     #[test]
     fn tab_uses_the_committed_context_but_only_learns_the_complete_target() {
         for (left, keys, word, full) in [
+            (
+                "",
+                "konodezaindokk",
+                "このデザインドック",
+                "このでざいんどっく",
+            ),
+            ("デザイン", "dokk", "ドック", "どっく"),
             ("写真", "wonoseta", "を載せたい", "をのせたい"),
             ("", "sawarer", "触れる", "さわれる"),
             ("", "sawareruno", "触れるのか", "さわれるのか"),

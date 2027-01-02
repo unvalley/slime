@@ -3,6 +3,7 @@
 //! to the next lattice or to completion and history lookups.
 use super::{LiveStablePrefix, SlimeEngine, grammar, is_live_converted_character};
 
+mod phrase;
 mod ranker;
 mod storage;
 mod tail;
@@ -71,11 +72,15 @@ impl SentenceModel {
         })
     }
 
-    fn count(&self, key: u128, cache: &mut Counts) -> f32 {
+    fn count_hash(key: u128) -> u64 {
         let low = u64::try_from(key & u128::from(u64::MAX)).unwrap_or_default();
         let high = u64::try_from(key >> 64).unwrap_or_default();
         let key = low ^ high.wrapping_mul(0xd6e8_feb8_6659_fd93);
-        let hash = (key ^ (key >> 23)).wrapping_mul(0x9E37_79B1_85EB_CA87);
+        (key ^ (key >> 23)).wrapping_mul(0x9E37_79B1_85EB_CA87)
+    }
+
+    fn count(&self, key: u128, cache: &mut Counts) -> f32 {
+        let hash = Self::count_hash(key);
         let slot = &mut cache.frequencies[(hash >> 32) as usize % 256];
         if slot.0 != hash {
             *slot = (hash, self.lookup(hash));

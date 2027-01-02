@@ -38,6 +38,38 @@ impl SlimeEngine {
         Some((full, word))
     }
 
+    // When both ordinary menus are empty, require a frequent occurrence
+    // across the caret as well as the usual automatic noun confidence.
+    pub(super) fn confirmed_noun(
+        &self,
+        prefix: &str,
+        pending: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        let model = self.sentence_model?;
+        let (Some(left), "") = self.conversion_contexts(None) else {
+            return None;
+        };
+        if !pending.is_empty()
+            || self.live_preview_suppressed
+            || !(9..=27).contains(&prefix.len())
+            || !left.ends_with(super::is_live_boundary_particle_character)
+            || !self.dictionary.has_noun_continuations(prefix)
+            || self.dictionary.has_exact_reading(prefix)
+            || self.user_data.has_personalization_in_reading(prefix, false)
+        {
+            return None;
+        }
+        // Back up only the dictionary winner. Searching lower-ranked
+        // alternatives after a veto can attach a different word ending.
+        self.dictionary
+            .noun_continuations(prefix, left, true)
+            .into_iter()
+            .next()
+            .filter(|&(full, word)| {
+                model.confirms_noun(left, word) && !self.user_data.has_personal_spelling(full)
+            })
+    }
+
     fn homophone_completion(
         &self,
         prefix: &str,

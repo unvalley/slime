@@ -5541,6 +5541,12 @@ impl SlimeEngine {
             return None;
         }
         if self.romaji.pending() == "n"
+            && self.sentence_model.is_some()
+            && let Some(held) = usage::pending_negative(reading, &preview.surface)
+        {
+            return Some(held);
+        }
+        if self.romaji.pending() == "n"
             && self.reading.len() == 2 * 'あ'.len_utf8()
             && reading.strip_suffix('ん') == Some(&self.reading)
             && self.sentence_model.is_some()
@@ -7678,6 +7684,9 @@ impl SlimeEngine {
         self.merge_noun_completions(&words, &lead, suffix, suggestions);
         if suggestions.len() > 1 {
             Dictionary::prefer_frequent_spelling(suggestions, &lead);
+            if let Some(model) = self.sentence_model {
+                model.rank_phrase(&lead, suggestions);
+            }
         }
         self.refine_completion_lead(&r[..offset], &lead, suggestions);
     }
@@ -7688,6 +7697,14 @@ impl SlimeEngine {
         let Some(word) = menu.first().and_then(|s| s.strip_prefix(lead)) else {
             return;
         };
+        if self.sentence_model.is_some()
+            && let Some(better) = self.usage_choice(prefix, lead)
+        {
+            for item in menu.iter_mut().filter(|item| item.starts_with(lead)) {
+                item.replace_range(..lead.len(), &better);
+            }
+            return;
+        }
         if let Some(better) = self.corrected_completion_lead(prefix, lead, word)
             && better != lead
         {
@@ -8067,6 +8084,12 @@ impl SlimeEngine {
                     automatic = !self.suggest_words(&mut suggestions, true);
                     if automatic {
                         self.add_noun_continuations(&mut suggestions);
+                        if suggestions.is_empty()
+                            && let Some((_, word)) =
+                                self.confirmed_noun(&self.reading, self.romaji.pending())
+                        {
+                            suggestions.push(word.to_owned());
+                        }
                     }
                 }
             }
@@ -8288,6 +8311,18 @@ impl SlimeEngine {
         None
     }
 
+    fn confirmed_completion_reading(
+        &self,
+        prefix: &str,
+        pending: &str,
+    ) -> Option<(String, String)> {
+        self.committed_completion(prefix, pending).or_else(|| {
+            self.confirmed_noun(prefix, pending)
+                .or_else(|| expressions::suggestion(prefix, ""))
+                .map(|(r, w)| (r.to_owned(), w.to_owned()))
+        })
+    }
+
     fn record_completion_history(&mut self, prefix: &str, pending: &str, surface: &str) {
         if self.is_private() {
             self.session_history.reset_context();
@@ -8299,9 +8334,8 @@ impl SlimeEngine {
         }
         let Some(reading) = self.user_data.promote_completion(prefix, surface) else {
             // Never learn the typed prefix as a reading of a longer word.
-            if let Some((full, word)) = self.committed_completion(prefix, pending).or_else(|| {
-                expressions::suggestion(prefix, "").map(|(r, w)| (r.to_owned(), w.to_owned()))
-            }) && word == surface
+            if let Some((full, word)) = self.confirmed_completion_reading(prefix, pending)
+                && word == surface
             {
                 self.user_data.record(&full, surface);
                 self.session_history.record_commit(&full, surface);

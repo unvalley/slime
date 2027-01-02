@@ -144,7 +144,19 @@ def check_committed_context(engine):
         actual = engine.replay(keys, left=left)
         if actual != (expected, expected):
             raise AssertionError((left, keys, expected, actual))
-    print(len(checks) + len(senses), "committed context checks passed")
+    for left, keys, expected in [
+        ("", "sashiminomoria", "刺身の盛り合わせ"),
+        ("", "yuujinnnosyou", "友人の紹介"),
+        ("絵本の", "yomiki", "読み聞かせ"),
+    ]:
+        menu = engine.replay(keys, left=left, candidates=True, tab=True)
+        if menu[:1] != [expected]:
+            raise AssertionError((left, keys, expected, menu))
+    for keys, expected in [("kigakikanai", "気が利かない"), ("yuuzuugakikanai", "融通が利かない")]:
+        frames = trace(engine, keys)
+        if frames[-1] != expected or any("期間" in frame for frame in frames):
+            raise AssertionError((keys, frames))
+    print(len(checks) + len(senses) + 5, "context checks passed")
 
 
 def check_inflections(engine):

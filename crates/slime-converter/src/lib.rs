@@ -2801,6 +2801,38 @@ impl Dictionary {
         continuations::rank(compact::continuations(prefix), prefix, lead, automatic)
     }
 
+    /// Visit the bounded shortlist before semantic pruning. A rare noun
+    /// can still form a very common compound with the displayed lead.
+    pub fn visit_compound_nouns(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&'static str, &'static str),
+    ) {
+        if self.bundled.is_none() {
+            return;
+        }
+        let mut fields = compact::continuations(prefix).split('\t');
+        while let (Some(_), Some(penalty), Some(reading), Some(word)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        {
+            if penalty == "0" && reading.len() >= prefix.len() + 2 * 'あ'.len_utf8() {
+                visit(reading, word);
+            }
+        }
+    }
+
+    /// Match the longest visible suffix in a single dictionary lookup.
+    #[must_use]
+    pub fn written_suffix<'a>(&self, reading: &str, text: &'a str) -> Option<(&'a str, &'a str)> {
+        let mut longest = 0;
+        self.for_each_exact(reading, |entry| {
+            if entry.surface.len() > longest && text.ends_with(entry.surface) {
+                longest = entry.surface.len();
+            }
+        });
+        (longest > 0).then(|| text.split_at(text.len() - longest))
+    }
+
     // Only compare costs from the same lexicon. A low cost in an
     // optional terminology pack reflects priority, not word frequency.
     fn loanword_cost(&self, reading: &str, word: &str) -> Option<i32> {

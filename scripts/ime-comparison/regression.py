@@ -374,6 +374,27 @@ def check_time_expressions(engine):
     print(count, "time expressions passed")
 
 
+def check_compound_menus(engine):
+    # Accepting a prediction must keep the earlier clause intact. A live
+    # homophone by itself is insufficient evidence for rewriting that lead.
+    for reading, expected in (
+        ("ぐんまけんふじおかししゅっ", "群馬県藤岡市出身"),
+        ("ぶるじょあのさいこうのもらるはぷろれた", "ブルジョアの最高のモラルはプロレタリア"),
+        ("すらいどぜんめんにぐらふぃ", "スライド全面にグラフィック"),
+        ("ようせいしょをていしゅ", "要請書を提出"),
+        ("どくじのものが", "独自の物語"),
+    ):
+        menu = engine.replay(romaji(reading), candidates=True, tab=True)
+        if menu[:1] != [expected]:
+            raise AssertionError((reading, menu))
+    for reading in ("ちばけんしゅっしん", "ただしもーしょんがおおきい", "さいふにやさしい",
+                    "いまのにほんのしゃかいにはかるちゃーがまったくない", "れしぴ", "こーど"):
+        menu = engine.replay(romaji(reading), candidates=True)
+        if menu:
+            raise AssertionError((reading, menu))
+    print("Compound and completed-phrase menus passed")
+
+
 def check_completion_boundaries(engine):
     for kana in ("ありえな", "ありえない", "これじゃない", "あしがおもい",
                  "とてもおもい", "ごごきゅうかをしんせい"):
@@ -434,6 +455,7 @@ def main():
     check_live_tail_continuity(current)
     check_word_pairs(current)
     check_completion_boundaries(current)
+    check_compound_menus(current)
     check_time_expressions(current)
     if args.baseline_bundle:
         compare_updates(Slime.installed(args.baseline_bundle), current, cases("general"), args.report)

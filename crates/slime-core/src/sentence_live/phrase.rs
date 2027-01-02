@@ -26,6 +26,44 @@ impl Support {
 }
 
 impl SentenceModel {
+    // Count only n-grams spanning the proposed split. The unigram
+    // frequency of either side does not establish a compound.
+    pub(crate) fn join_count(&self, lead: &str, word: &str) -> f32 {
+        self.boundary_count(lead, word, 2)
+    }
+
+    // A common base (大学) says little about an extension (大学生).
+    // Count the next character too before offering a longer compound.
+    pub(crate) fn compound_count(&self, lead: &str, word: &str) -> f32 {
+        self.boundary_count(lead, word, 3)
+    }
+
+    fn boundary_count(&self, lead: &str, word: &str, width: usize) -> f32 {
+        let mut key = 0_u128;
+        let mut len = 0;
+        for c in lead.chars().rev().take(2) {
+            if u32::from(c) > 0xffff {
+                return 0.;
+            }
+            key |= u128::from(c) << (16 * len);
+            len += 1;
+        }
+        if len == 0 {
+            return 0.;
+        }
+        for c in word.chars().take(width) {
+            if u32::from(c) > 0xffff {
+                return 0.;
+            }
+            key = key << 16 | u128::from(c);
+            len += 1;
+        }
+        if len < 3 {
+            return 0.;
+        }
+        self.lookup(Self::count_hash(key))
+    }
+
     fn phrase_support(&self, lead: &str, word: &str) -> Option<Support> {
         let mut chars = lead.chars().rev().map(u128::from);
         let (particle, last, prev) = (chars.next()?, chars.next()?, chars.next()?);

@@ -25,6 +25,7 @@ mod hokan;
 mod homophones;
 mod live_conversion;
 mod loanword_tail;
+mod phrase_completion;
 mod predicate;
 mod sentence_live;
 mod session_history;
@@ -2611,7 +2612,7 @@ impl SlimeEngine {
         self.rebuild_ascii_surfaces();
         self.live_preview_suppressed = false;
         self.refresh_live_preview();
-        self.refresh_completion_actions(true)
+        self.refresh_completion_actions(None)
     }
 
     /// Enables optional romaji typo suggestions for explicit conversion.
@@ -2650,7 +2651,7 @@ impl SlimeEngine {
         }
         self.rebuild_ascii_surfaces();
         self.refresh_live_preview();
-        self.refresh_completion_actions(true)
+        self.refresh_completion_actions(None)
     }
 
     /// Breaks the transient left-context chain after an external caret,
@@ -5817,12 +5818,15 @@ impl SlimeEngine {
         self.resolve_literal_ending();
         self.refresh_sentence();
         let preedit = self.preedit();
-        let mut actions = if preedit.is_empty() {
-            vec![SlimeAction::Clear]
-        } else {
-            vec![SlimeAction::UpdatePreedit(preedit)]
-        };
-        actions.extend(self.refresh_completion_actions(false));
+        let mut actions = self.refresh_completion_actions(Some(&preedit));
+        actions.insert(
+            0,
+            if preedit.is_empty() {
+                SlimeAction::Clear
+            } else {
+                SlimeAction::UpdatePreedit(preedit)
+            },
+        );
         actions
     }
 
@@ -8046,7 +8050,7 @@ impl SlimeEngine {
         }
     }
 
-    fn refresh_completion_actions(&mut self, include_preedit: bool) -> Vec<SlimeAction> {
+    fn refresh_completion_actions(&mut self, preedit: Option<&str>) -> Vec<SlimeAction> {
         let had_completions = self.candidate_kind == Some(CandidateKind::Completion);
         if self.phase() == Phase::Converting {
             return Vec::new();
@@ -8085,6 +8089,11 @@ impl SlimeEngine {
                     if automatic {
                         self.add_noun_continuations(&mut suggestions);
                         if suggestions.is_empty()
+                            && let Some(text) = preedit
+                        {
+                            self.phrase_continuations(text, &mut suggestions);
+                        }
+                        if suggestions.is_empty()
                             && let Some((_, word)) =
                                 self.confirmed_noun(&self.reading, self.romaji.pending())
                         {
@@ -8097,6 +8106,9 @@ impl SlimeEngine {
 
         if automatic && !suggestions.is_empty() {
             self.filter_predicate_suggestions(&mut suggestions);
+            if let Some(text) = preedit {
+                self.filter_phrase_menu(text, &mut suggestions);
+            }
         }
         if !suggestions.is_empty() && self.completed_word_needs_no_menu(&mut suggestions, automatic)
         {
@@ -8137,7 +8149,7 @@ impl SlimeEngine {
                 selected: self.selected,
             });
         }
-        if include_preedit && (!self.reading.is_empty() || !self.romaji.pending().is_empty()) {
+        if preedit.is_none() && (!self.reading.is_empty() || !self.romaji.pending().is_empty()) {
             actions.insert(0, SlimeAction::UpdatePreedit(self.preedit()));
         }
         actions

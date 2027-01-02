@@ -152,14 +152,32 @@ impl SlimeEngine {
                 return;
             }
             let compound = lead.ends_with(is_live_converted_character);
-            if !compound && !lead.ends_with(|c| is_likely_particle_character(c) || c == '、') {
+            // A relative clause can also modify the noun directly
+            // (静止している + 状態). Require the longer history below.
+            if !compound
+                && !lead.ends_with(|c| {
+                    is_likely_particle_character(c)
+                        || matches!(c, '、' | 'る' | 'た' | 'い' | 'な' | 'や')
+                })
+            {
                 return;
             }
             let prior = model.join_count(lead, tail);
             let mut best = None;
-            let mut threshold = (prior * 4.).max(if compound { 32. } else { 256. });
+            let mut threshold = (prior * 4.).max(if compound {
+                32.
+            } else if lead.ends_with(is_likely_particle_character) {
+                256.
+            } else {
+                128.
+            });
             self.dictionary.visit_compound_nouns(suffix, |full, word| {
-                if word.starts_with(tail) {
+                if word.starts_with(tail)
+                    || (!compound
+                        && lead.ends_with(super::is_hiragana)
+                        && !lead.ends_with(is_likely_particle_character)
+                        && tail.chars().any(super::is_kanji_character))
+                {
                     return;
                 }
                 let hits = model.compound_count(lead, word);

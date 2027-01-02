@@ -35,13 +35,20 @@ impl SentenceModel {
     // A common base (大学) says little about an extension (大学生).
     // Count the next character too before offering a longer compound.
     pub(crate) fn compound_count(&self, lead: &str, word: &str) -> f32 {
-        self.boundary_count(lead, word, 3)
+        let hits = self.boundary_count(lead, word, 3);
+        // A five-character model can also see the fourth character
+        // with a shorter left history. Reject unsupported extensions.
+        if hits >= 32. && word.chars().nth(3).is_some() && self.boundary_count(lead, word, 4) == 0.
+        {
+            return 0.;
+        }
+        hits
     }
 
     fn boundary_count(&self, lead: &str, word: &str, width: usize) -> f32 {
         let mut key = 0_u128;
         let mut len = 0;
-        for c in lead.chars().rev().take(2) {
+        for c in lead.chars().rev().take(2.min(5 - width)) {
             if u32::from(c) > 0xffff {
                 return 0.;
             }

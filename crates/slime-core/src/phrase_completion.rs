@@ -15,11 +15,46 @@ fn phonetic_split<'a>(text: &'a str, suffix: &str) -> Option<(&'a str, &'a str)>
         .then_some((lead, tail))
 }
 
+// A checkpoint captured before sentence conversion can turn a whole
+// earlier clause back into kana. Ignore the active end of the word and
+// require both a loss of kanji and a substantial expansion in kana.
+fn reverts_clause(text: &str, item: &str) -> bool {
+    if text.len() < 8 * 'あ'.len_utf8() || item.len() < 6 * 'あ'.len_utf8() {
+        return false;
+    }
+    let common = text
+        .chars()
+        .zip(item.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let (before, after) = (&text[common..], &item[common..]);
+    if before.len() < 6 * 'あ'.len_utf8()
+        || after.len() < 5 * 'あ'.len_utf8()
+        || before
+            .chars()
+            .rev()
+            .skip(3)
+            .filter(|&c| super::is_kanji_character(c))
+            .nth(1)
+            .is_none()
+    {
+        return false;
+    }
+    let kana = |s: &str| {
+        s.chars()
+            .rev()
+            .skip(2)
+            .filter(|&c| super::is_hiragana(c))
+            .count()
+    };
+    kana(after) >= kana(before) + 3
+}
+
 impl SlimeEngine {
     pub(super) fn filter_phrase_menu(&self, text: &str, items: &mut Vec<String>) {
         if items.is_empty()
             || self.sentence_model.is_none()
-            || !self.romaji.pending().is_empty()
             || !self.edit.prefix.is_empty()
             || self.is_private()
             || self.live_preview_suppressed
@@ -27,8 +62,11 @@ impl SlimeEngine {
         {
             return;
         }
-        self.preserve_visible_lead(text, items);
-        if self.breaks_inflection(text, &items[0]) {
+        let settled = self.romaji.pending().is_empty();
+        if settled {
+            self.preserve_visible_lead(text, items);
+        }
+        if (settled && self.breaks_inflection(text, &items[0])) || reverts_clause(text, &items[0]) {
             items.clear();
         }
     }
@@ -205,6 +243,22 @@ impl SlimeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_long_converted_clauses_even_during_pending_input() {
+        assert!(reverts_clause(
+            "来週の会議で資料を配布す",
+            "らいしゅうのかいぎでしりょうを配布する"
+        ));
+        assert!(!reverts_clause(
+            "来週の会議で資料を配布す",
+            "来週の会議で資料を配布する"
+        ));
+        assert!(!reverts_clause(
+            "チャンポンではなく、注かりょう",
+            "ちゃんぽんではなく、中華料理"
+        ));
+    }
 
     #[test]
     fn split_does_not_cut_an_existing_kanji_or_unrelated_kana() {
